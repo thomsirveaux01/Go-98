@@ -45,6 +45,9 @@ const (
 //go:cgo_import_dynamic runtime._IsProcessorFeaturePresent IsProcessorFeaturePresent%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._SetThreadContext SetThreadContext%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._LoadLibraryExW LoadLibraryExW%3 "kernel32.dll"
+// win98se-fork: Win9x LoadLibraryExW returns ERROR_CALL_NOT_IMPLEMENTED (120);
+// LoadLibraryA is the Win9x-native loader (design docs/07 §A.4).
+//go:cgo_import_dynamic runtime._LoadLibraryA LoadLibraryA%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._PostQueuedCompletionStatus PostQueuedCompletionStatus%4 "kernel32.dll"
 //go:cgo_import_dynamic runtime._QueryPerformanceCounter QueryPerformanceCounter%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._QueryPerformanceFrequency QueryPerformanceFrequency%1 "kernel32.dll"
@@ -102,6 +105,7 @@ var (
 	_IsProcessorFeaturePresent,
 	_SetThreadContext,
 	_LoadLibraryExW,
+	_LoadLibraryA,
 	_PostQueuedCompletionStatus,
 	_QueryPerformanceCounter,
 	_QueryPerformanceFrequency,
@@ -150,6 +154,8 @@ var (
 	ntdlldll            = [...]uint16{'n', 't', 'd', 'l', 'l', '.', 'd', 'l', 'l', 0}
 	powrprofdll         = [...]uint16{'p', 'o', 'w', 'r', 'p', 'r', 'o', 'f', '.', 'd', 'l', 'l', 0}
 	winmmdll            = [...]uint16{'w', 'i', 'n', 'm', 'm', '.', 'd', 'l', 'l', 0}
+	// win98se-fork: ANSI name for LoadLibraryA (Win9x path).
+	winmmnameA          = [...]byte{'w', 'i', 'n', 'm', 'm', '.', 'd', 'l', 'l', 0}
 )
 
 // Function to be called by windows CreateThread
@@ -428,7 +434,10 @@ func initHighResTimer() {
 		// Only load winmm.dll if we need it.
 		// This avoids a dependency on winmm.dll for Go programs
 		// that run on new Windows versions.
-		m32 := windowsLoadSystemLib(winmmdll[:])
+		// win98se-fork: LoadLibraryA (ANSI) — Win9x LoadLibraryExW is not
+		// implemented (errno 120, measured 2026-12-04 in-guest). winmm.dll
+		// lives in the system directory, which LoadLibraryA searches.
+		m32 := stdcall(_LoadLibraryA, uintptr(unsafe.Pointer(&winmmnameA[0])))  //nolint
 		if m32 == 0 {
 			print("runtime: LoadLibraryExW failed; errno=", getlasterror(), "\n")
 			throw("winmm.dll not found")
