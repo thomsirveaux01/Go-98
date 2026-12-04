@@ -14,13 +14,10 @@ func preventErrorDialogs() {
 	errormode := stdcall(_GetErrorMode)
 	stdcall(_SetErrorMode, errormode|windows.SEM_FAILCRITICALERRORS|windows.SEM_NOGPFAULTERRORBOX|windows.SEM_NOOPENFILEERRORBOX)
 
-	// Disable WER fault reporting UI.
-	// Do this even if WER is disabled as a whole,
-	// as WER might be enabled later with setTraceback("wer")
-	// and we still want the fault reporting UI to be disabled if this happens.
-	var werflags uintptr
-	stdcall(_WerGetFlags, windows.CurrentProcess, uintptr(unsafe.Pointer(&werflags)))
-	stdcall(_WerSetFlags, werflags|windows.WER_FAULT_REPORTING_NO_UI)
+	// win98se-fork: WER (Windows Error Reporting) does not exist on Win98 —
+	// WerGetFlags/WerSetFlags calls removed (docs/07 D-1: source-level removal
+	// so the imports vanish). The GetErrorMode/SetErrorMode above exist on
+	// Win98 and already suppress the critical-errors dialog.
 }
 
 // enableWER re-enables Windows error reporting without fault reporting UI.
@@ -40,7 +37,10 @@ func sehtramp()
 func sigresume()
 
 func initExceptionHandler() {
-	stdcall(_AddVectoredExceptionHandler, 1, abi.FuncPCABI0(exceptiontramp))
+	// win98se-fork (docs/07 D-4): Win98 has no vectored exception handling —
+	// AddVectoredExceptionHandler removed. Per-thread SEH frames replacing
+	// the VEH path is batch 1.5; until then faults are not caught by Go
+	// (startup + no-panic programs run fine; a real fault goes to the OS).
 	if GOARCH == "386" {
 		// use SetUnhandledExceptionFilter for windows-386.
 		// note: SetUnhandledExceptionFilter handler won't be called, if debugging.
@@ -458,7 +458,9 @@ func dieFromException(info *windows.ExceptionRecord, r *windows.Context) {
 			}
 		}
 	}
-	stdcall(_RaiseFailFastException, uintptr(unsafe.Pointer(info)), uintptr(unsafe.Pointer(r)), windows.FAIL_FAST_GENERATE_EXCEPTION_ADDRESS)
+	// win98se-fork: RaiseFailFastException does not exist on Win98. Exit with
+	// code 2 (Go's conventional crash status) instead.
+	stdcall(_ExitProcess, 2)
 }
 
 // gsignalStack is unused on Windows.

@@ -18,13 +18,13 @@ const (
 )
 
 //go:cgo_import_dynamic runtime._AddVectoredContinueHandler AddVectoredContinueHandler%2 "kernel32.dll"
-//go:cgo_import_dynamic runtime._AddVectoredExceptionHandler AddVectoredExceptionHandler%2 "kernel32.dll"
+// win98se-fork: _AddVectoredExceptionHandler import removed (Win98 lacks VEH)
 //go:cgo_import_dynamic runtime._CloseHandle CloseHandle%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._CreateEventA CreateEventA%4 "kernel32.dll"
 //go:cgo_import_dynamic runtime._CreateIoCompletionPort CreateIoCompletionPort%4 "kernel32.dll"
 //go:cgo_import_dynamic runtime._CreateThread CreateThread%6 "kernel32.dll"
 //go:cgo_import_dynamic runtime._CreateWaitableTimerA CreateWaitableTimerA%3 "kernel32.dll"
-//go:cgo_import_dynamic runtime._CreateWaitableTimerExW CreateWaitableTimerExW%4 "kernel32.dll"
+// win98se-fork: _CreateWaitableTimerExW import removed (Win98 lacks it)
 //go:cgo_import_dynamic runtime._DuplicateHandle DuplicateHandle%7 "kernel32.dll"
 //go:cgo_import_dynamic runtime._ExitProcess ExitProcess%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._FreeEnvironmentStringsW FreeEnvironmentStringsW%1 "kernel32.dll"
@@ -36,7 +36,8 @@ const (
 //go:cgo_import_dynamic runtime._GetLastError GetLastError%0 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetProcAddress GetProcAddress%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetProcessAffinityMask GetProcessAffinityMask%3 "kernel32.dll"
-//go:cgo_import_dynamic runtime._GetQueuedCompletionStatusEx GetQueuedCompletionStatusEx%6 "kernel32.dll"
+// win98se-fork: _GetQueuedCompletionStatusEx import removed (Win98 lacks it;
+// netpoll stubbed in v1 — see netpoll_windows.go)
 //go:cgo_import_dynamic runtime._GetStdHandle GetStdHandle%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetSystemDirectoryA GetSystemDirectoryA%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetSystemInfo GetSystemInfo%1 "kernel32.dll"
@@ -47,7 +48,7 @@ const (
 //go:cgo_import_dynamic runtime._PostQueuedCompletionStatus PostQueuedCompletionStatus%4 "kernel32.dll"
 //go:cgo_import_dynamic runtime._QueryPerformanceCounter QueryPerformanceCounter%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._QueryPerformanceFrequency QueryPerformanceFrequency%1 "kernel32.dll"
-//go:cgo_import_dynamic runtime._RaiseFailFastException RaiseFailFastException%3 "kernel32.dll"
+// win98se-fork: _RaiseFailFastException import removed (Win98 lacks WER)
 //go:cgo_import_dynamic runtime._ResumeThread ResumeThread%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._RtlLookupFunctionEntry RtlLookupFunctionEntry%3 "kernel32.dll"
 //go:cgo_import_dynamic runtime._RtlVirtualUnwind  RtlVirtualUnwind%8 "kernel32.dll"
@@ -56,7 +57,7 @@ const (
 // win98se-fork D-3: fs:0x34 garbage on Win98; use the real API
 //go:cgo_import_dynamic runtime._SetLastError SetLastError%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._SetEvent SetEvent%1 "kernel32.dll"
-//go:cgo_import_dynamic runtime._SetProcessPriorityBoost SetProcessPriorityBoost%2 "kernel32.dll"
+// win98se-fork: _SetProcessPriorityBoost import removed (Win98 lacks it)
 //go:cgo_import_dynamic runtime._SetThreadPriority SetThreadPriority%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._SetUnhandledExceptionFilter SetUnhandledExceptionFilter%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._SetWaitableTimer SetWaitableTimer%6 "kernel32.dll"
@@ -68,8 +69,7 @@ const (
 //go:cgo_import_dynamic runtime._VirtualQuery VirtualQuery%3 "kernel32.dll"
 //go:cgo_import_dynamic runtime._WaitForSingleObject WaitForSingleObject%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._WaitForMultipleObjects WaitForMultipleObjects%4 "kernel32.dll"
-//go:cgo_import_dynamic runtime._WerGetFlags WerGetFlags%2 "kernel32.dll"
-//go:cgo_import_dynamic runtime._WerSetFlags WerSetFlags%1 "kernel32.dll"
+// win98se-fork: _WerGetFlags/_WerSetFlags imports removed (Win98 lacks WER)
 //go:cgo_import_dynamic runtime._WriteConsoleW WriteConsoleW%5 "kernel32.dll"
 //go:cgo_import_dynamic runtime._WriteFile WriteFile%5 "kernel32.dll"
 
@@ -80,13 +80,11 @@ var (
 	// All these variables are set by the Windows executable
 	// loader before the Go program starts.
 	_AddVectoredContinueHandler,
-	_AddVectoredExceptionHandler,
 	_CloseHandle,
 	_CreateEventA,
 	_CreateIoCompletionPort,
 	_CreateThread,
 	_CreateWaitableTimerA,
-	_CreateWaitableTimerExW,
 	_DuplicateHandle,
 	_ExitProcess,
 	_FreeEnvironmentStringsW,
@@ -97,7 +95,6 @@ var (
 	_GetLastError,
 	_GetProcAddress,
 	_GetProcessAffinityMask,
-	_GetQueuedCompletionStatusEx,
 	_GetStdHandle,
 	_GetSystemDirectoryA,
 	_GetSystemInfo,
@@ -108,7 +105,6 @@ var (
 	_PostQueuedCompletionStatus,
 	_QueryPerformanceCounter,
 	_QueryPerformanceFrequency,
-	_RaiseFailFastException,
 	_ResumeThread,
 	_RtlLookupFunctionEntry,
 	_RtlVirtualUnwind,
@@ -116,7 +112,6 @@ var (
 	_SetErrorMode,
 	_SetLastError,
 	_SetEvent,
-	_SetProcessPriorityBoost,
 	_SetThreadPriority,
 	_SetUnhandledExceptionFilter,
 	_SetWaitableTimer,
@@ -128,8 +123,6 @@ var (
 	_VirtualQuery,
 	_WaitForSingleObject,
 	_WaitForMultipleObjects,
-	_WerGetFlags,
-	_WerSetFlags,
 	_WriteConsoleW,
 	_WriteFile,
 	_ stdFunction
@@ -276,15 +269,18 @@ func cpu_isProcessorFeaturePresent(processorFeature uint32) bool {
 }
 
 func loadOptionalSyscalls() {
+	// win98se-fork: bcryptprimitives.dll and ntdll.dll do not exist on Win98.
+	// Missing is now non-fatal (docs/07 A.1/A.3): _ProcessPrng stays nil
+	// (readRandom falls back to the runtime's time-based seed) and the ntdll
+	// lookups are skipped (their users self-check for nil).
 	bcryptPrimitives := windowsLoadSystemLib(bcryptprimitivesdll[:])
-	if bcryptPrimitives == 0 {
-		throw("bcryptprimitives.dll not found")
+	if bcryptPrimitives != 0 {
+		_ProcessPrng = windowsFindfunc(bcryptPrimitives, []byte("ProcessPrng\000"))
 	}
-	_ProcessPrng = windowsFindfunc(bcryptPrimitives, []byte("ProcessPrng\000"))
 
 	n32 := windowsLoadSystemLib(ntdlldll[:])
 	if n32 == 0 {
-		throw("ntdll.dll not found")
+		return
 	}
 	_NtCreateWaitCompletionPacket = windowsFindfunc(n32, []byte("NtCreateWaitCompletionPacket\000"))
 	if _NtCreateWaitCompletionPacket != nil {
@@ -414,11 +410,12 @@ var haveHighResSleep = false
 // resolution timer. createHighResTimer returns new timer
 // handle or 0, if CreateWaitableTimerEx failed.
 func createHighResTimer() uintptr {
-	// As per @jstarks, see
-	// https://github.com/golang/go/issues/8687#issuecomment-656259353
-	return stdcall(_CreateWaitableTimerExW, 0, 0,
-		windows.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-		windows.SYNCHRONIZE|windows.TIMER_QUERY_STATE|windows.TIMER_MODIFY_STATE)
+	// win98se-fork: CreateWaitableTimerExW does not exist on Win98 — always
+	// report unavailable. Consequences (all handled by stock fallback paths):
+	// haveHighResTimer=false → winmm timeBeginPeriod path (exists on Win98),
+	// minit skips per-thread high-res timers, netpoll queue timer unused
+	// (netpoll is stubbed in v1 anyway). Import removed.
+	return 0
 }
 
 func initHighResTimer() {
@@ -450,6 +447,10 @@ var canUseLongPaths bool
 
 // initLongPathSupport enables long path support.
 func initLongPathSupport() {
+	// win98se-fork: ntdll is absent on Win98 (nil function pointers) — skip.
+	if _RtlGetVersion == nil || _RtlGetCurrentPeb == nil {
+		return
+	}
 	const (
 		IsLongPathAwareProcess = 0x80
 		PebBitFieldOffset      = 3
@@ -495,11 +496,19 @@ func osinit() {
 	// of dedicated threads -- GUI, IO, computational, etc. Go processes use
 	// equivalent threads that all do a mix of GUI, IO, computations, etc.
 	// In such context dynamic priority boosting does nothing but harm, so we turn it off.
-	stdcall(_SetProcessPriorityBoost, windows.CurrentProcess, 1)
+	// win98se-fork: SetProcessPriorityBoost does not exist on Win98 — call
+	// removed (docs/07 A.5); perf nicety, not correctness.
 }
 
 //go:nosplit
 func readRandom(r []byte) int {
+	// win98se-fork (RNG decision): no ProcessPrng on Win98. Returning 0 makes
+	// randinit fall back to readTimeRandom (rand.go) — the approved clock-
+	// based stand-in. NOT for crypto: real entropy source required before
+	// Phase 4 (docs/07 risk 5).
+	if _ProcessPrng == nil {
+		return 0
+	}
 	n := 0
 	if stdcall(_ProcessPrng, uintptr(unsafe.Pointer(&r[0])), uintptr(len(r)))&0xff != 0 {
 		n = len(r)

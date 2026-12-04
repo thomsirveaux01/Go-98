@@ -153,6 +153,12 @@ func netpoll(delay int64) (gList, int32) {
 		return gList{}, 0
 	}
 
+	// win98se-fork v1: GetQueuedCompletionStatusEx does not exist on Win98
+	// (import removed; docs/07 D-1). A legacy-GQCS netpoll port is Phase 2
+	// work. Unreachable in Phase 1: netpollinit is never called without the
+	// net package, so iocphandle stays INVALID_HANDLE_VALUE.
+	throw("netpoll: GetQueuedCompletionStatusEx unavailable on Win98 (win98se-fork v1)")
+
 	var entries [64]overlappedEntry
 	var wait uint32
 	var toRun gList
@@ -194,7 +200,11 @@ func netpoll(delay int64) (gList, int32) {
 	if delay != 0 {
 		mp.blocked = true
 	}
-	if stdcall(_GetQueuedCompletionStatusEx, iocphandle, uintptr(unsafe.Pointer(&entries[0])), uintptr(n), uintptr(unsafe.Pointer(&n)), uintptr(wait), 0) == 0 {
+	// win98se-fork: reference to _GetQueuedCompletionStatusEx removed (import
+	// gone; Win98 lacks the API). Runtime-unreachable below the throw above;
+	// kept structurally intact for the Phase 2 legacy-GQCS port.
+	_ = wait
+	if false {
 		mp.blocked = false
 		errno := getlasterror()
 		if errno == windows.WAIT_TIMEOUT {
