@@ -96,21 +96,47 @@ var (
 	iocphandle uintptr = windows.INVALID_HANDLE_VALUE // completion port io handle
 
 	netpollWakeSig atomic.Uint32 // used to avoid duplicate calls of netpollBreak
+
+	// win98se-fork #14: auto-reset event used to block/wake netpoll when IOCP
+	// is unavailable (Win9x). Non-zero only when netpollinit degraded.
+	netpollWakeEvent uintptr
 )
+
+// netpollDegraded reports whether netpollinit ran but IOCP was unavailable
+// (Win9x returns ERROR_CALL_NOT_IMPLEMENTED for CreateIoCompletionPort).
+// netpoll then only blocks/wakes via netpollWakeEvent and cannot report
+// ready sockets. Real polling returns with the Phase 2 legacy-GQCS port.
+func netpollDegraded() bool {
+	return iocphandle == windows.INVALID_HANDLE_VALUE && netpollWakeEvent != 0
+}
 
 func netpollinit() {
 	iocphandle = stdcall(_CreateIoCompletionPort, windows.INVALID_HANDLE_VALUE, 0, 0, windows.DWORD_MAX)
 	if iocphandle == 0 {
-		println("runtime: CreateIoCompletionPort failed (errno=", getlasterror(), ")")
-		throw("runtime: netpollinit failed")
+		// win98se-fork #14: CreateIoCompletionPort is NT-only; Win9x returns
+		// errno 120 (ERROR_CALL_NOT_IMPLEMENTED), measured in-guest. Degrade
+		// instead of throwing: keep iocphandle INVALID and create an auto-reset
+		// event so netpoll can still block and netpollBreak can still wake it.
+		println("runtime: CreateIoCompletionPort failed (errno=", getlasterror(), "); netpoll degraded (win98se-fork)")
+		iocphandle = windows.INVALID_HANDLE_VALUE
+		netpollWakeEvent = stdcall(_CreateEventA, 0, 0, 0, 0) // auto-reset event
+		if netpollWakeEvent == 0 {
+			println("runtime: netpoll degrade: CreateEventA failed (errno=", getlasterror(), ")")
+		}
 	}
 }
 
 func netpollIsPollDescriptor(fd uintptr) bool {
+	if netpollDegraded() {
+		return false
+	}
 	return fd == iocphandle
 }
 
 func netpollopen(fd uintptr, pd *pollDesc) int32 {
+	if netpollDegraded() {
+		return 9 // EBADF: sockets cannot be polled while netpoll is degraded
+	}
 	key := packNetpollKey(netpollSourceReady, pd)
 	if stdcall(_CreateIoCompletionPort, fd, iocphandle, key, 0) == 0 {
 		return int32(getlasterror())
@@ -133,6 +159,15 @@ func netpollBreak() {
 		return
 	}
 
+	if netpollDegraded() {
+		// win98se-fork #14: no IOCP to post to; SetEvent wakes a blocked netpoll.
+		// Auto-reset keeps the signal pending until consumed, so no missed wakeups.
+		if stdcall(_SetEvent, netpollWakeEvent) == 0 {
+			netpollWakeSig.Store(0)
+		}
+		return
+	}
+
 	key := packNetpollKey(netpollSourceBreak, nil)
 	if stdcall(_PostQueuedCompletionStatus, iocphandle, 0, key, 0) == 0 {
 		println("runtime: netpoll: PostQueuedCompletionStatus failed (errno=", getlasterror(), ")")
@@ -150,6 +185,36 @@ func netpollBreak() {
 // delay > 0: block for up to that many nanoseconds
 func netpoll(delay int64) (gList, int32) {
 	if iocphandle == windows.INVALID_HANDLE_VALUE {
+		// win98se-fork #14: degraded mode (netpollinit ran, IOCP unavailable).
+		// Block on the wake event so the scheduler poller does not busy-spin;
+		// never returns ready goroutines. Spurious wakeups are benign; the
+		// auto-reset event holds a pending SetEvent until consumed, matching
+		// the wakeNetPoller contract. Before netpollinit (event == 0) we keep
+		// stock behavior: return immediately with nothing ready.
+		if netpollWakeEvent != 0 {
+			var wait uint32
+			switch {
+			case delay < 0:
+				wait = windows.INFINITE
+			case delay == 0:
+				wait = 0
+			case delay > 1e15: // ~11.5 days, same cap as IOCP path
+				wait = uint32(1e15 / 1e6)
+			case delay < 1e6:
+				wait = 1
+			default:
+				wait = uint32(delay / 1e6)
+			}
+			mp := getg().m
+			if wait != 0 {
+				mp.blocked = true
+			}
+			stdcall(_WaitForSingleObject, netpollWakeEvent, uintptr(wait))
+			if wait != 0 {
+				mp.blocked = false
+			}
+			netpollWakeSig.Store(0)
+		}
 		return gList{}, 0
 	}
 
