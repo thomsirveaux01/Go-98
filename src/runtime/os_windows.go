@@ -916,11 +916,30 @@ func sigblock(exiting bool) {
 
 // Called to initialize a new m (including the bootstrap m).
 // Called on the new thread, cannot allocate Go memory.
+// win98se-fork: Win9x kernel32 DuplicateHandle does not support
+// process/thread handles — measured errno=6 (ERROR_INVALID_HANDLE) on this
+// Win98 SE VM (2026-12-04, fork#7 THROW.TXT: "runtime.minit: duplicatehandle
+// failed"). MSDN documents DuplicateHandle's process/thread support as
+// NT-family; Win9x has no kernel thread objects to duplicate (no OpenThread
+// either). Values: 0=unprobed, 1=unsupported (use pseudo handle),
+// 2=supported.
+var threadHandleDup uint32
+
 func minit() {
 	var thandle uintptr
-	if stdcall(_DuplicateHandle, windows.CurrentProcess, windows.CurrentThread, windows.CurrentProcess, uintptr(unsafe.Pointer(&thandle)), 0, 0, windows.DUPLICATE_SAME_ACCESS) == 0 {
-		print("runtime.minit: duplicatehandle failed; errno=", getlasterror(), "\n")
-		throw("runtime.minit: duplicatehandle failed")
+	if atomic.Load(&threadHandleDup) == 1 {
+		// Known-unsupported (Win9x): GetCurrentThread pseudo handle. It is
+		// only meaningful in the owning thread — acceptable here because
+		// the cross-thread users (async preemption, CPU profiling) are
+		// disabled on Win98: preemptMSupported=false (D-4).
+		thandle = windows.CurrentThread
+	} else if stdcall(_DuplicateHandle, windows.CurrentProcess, windows.CurrentThread, windows.CurrentProcess, uintptr(unsafe.Pointer(&thandle)), 0, 0, windows.DUPLICATE_SAME_ACCESS) == 0 {
+		if atomic.Cas(&threadHandleDup, 0, 1) {
+			print("runtime.minit: DuplicateHandle(CurrentThread) failed; errno=", getlasterror(), " — win98se-fork: using pseudo thread handle (Win9x cannot duplicate thread handles)\n")
+		}
+		thandle = windows.CurrentThread
+	} else {
+		atomic.Store(&threadHandleDup, 2)
 	}
 
 	mp := getg().m
@@ -985,7 +1004,8 @@ func minit() {
 func unminit() {
 	mp := getg().m
 	lock(&mp.threadLock)
-	if mp.thread != 0 {
+	if mp.thread != 0 && atomic.Load(&threadHandleDup) != 1 {
+		// win98se-fork: never CloseHandle the pseudo handle (-2).
 		stdcall(_CloseHandle, mp.thread)
 		mp.thread = 0
 	}
@@ -1244,7 +1264,15 @@ func setThreadCPUProfiler(hz int32) {
 	atomic.Store((*uint32)(unsafe.Pointer(&getg().m.profilehz)), uint32(hz))
 }
 
-const preemptMSupported = true
+// win98se-fork D-4 (human-approved 2026-12-04): async preemption is
+// disabled for v1. Win9x cannot duplicate a thread handle (see
+// threadHandleDup), and preemptM throws when duplication fails — with this
+// true, any stopTheWorld (GC) reaches preemptM and dies. With false, the
+// runtime uses cooperative preemption only (gp.preempt + stackguard0
+// checkpoints set by preemptone/suspendG before calling preemptM); a
+// goroutine spinning with zero call sites can delay stopTheWorld —
+// acceptable for v1 bring-up.
+const preemptMSupported = false
 
 // suspendLock protects simultaneous SuspendThread operations from
 // suspending each other.
