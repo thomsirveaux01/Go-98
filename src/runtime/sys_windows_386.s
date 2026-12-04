@@ -59,6 +59,60 @@ TEXT sigtramp<>(SB),NOSPLIT,$0-0
 	BYTE $0xC2; WORD $4
 	RET // unreached; make assembler happy
 
+// win98se-fork D-4 (batch 1.5): per-thread SEH handler — replaces the NT-only
+// vectored-exception-handler registration (Win98 has no VEH). Installed as the
+// SEH chain head (fs:[0]) on every thread by _main (m0, rt0_windows_386.s) and
+// tstart (new Ms, below). Signature:
+//
+//	EXCEPTION_DISPOSITION __cdecl sehtramp(PEXCEPTION_RECORD Record,
+//	    PVOID EstablisherFrame, PCONTEXT Context, PVOID DispatcherContext)
+//
+// Calling convention: the OS dispatcher pops the four args (cdecl) — Win9x
+// kernel32 call site is `CALL handler` + `ADD ESP,10h` (godevtool.com Win32 EH
+// disassembly, external; Pietrek MSJ 1997 prototype) → plain RET here.
+// Dispositions coincide with sigtrampgo's returns: ContinueExecution=0,
+// ContinueSearch=1.
+//
+// Handler ABI facts are MEASURED on this VM (run 12, docs/06 §2.4): params
+// (Record, Frame, Context@ebp+0x10), CONTEXT matches NT layout (Eip@+0xB8),
+// CONTINUE_EXECUTION with modified context resumes at patched Eip.
+TEXT ·sehtramp(SB),NOSPLIT,$0-0
+	// Chain-unwind phases (EH_UNWINDING|EH_EXIT_UNWIND): Go logic must not
+	// run; keep searching so foreign/C-runtime frames unwind normally.
+	MOVL	4(SP), CX		// Record
+	MOVL	8(CX), CX		// ExceptionFlags
+	TESTL	$6, CX			// EH_UNWINDING(2) | EH_EXIT_UNWIND(4)
+	JNE		search
+
+	MOVL	4(SP), AX		// Record
+	MOVL	12(SP), CX		// Context
+	SUBL	$40, SP
+	// save callee-saved registers (same discipline as sigtramp)
+	MOVL	BX, 28(SP)
+	MOVL	BP, 16(SP)
+	MOVL	SI, 20(SP)
+	MOVL	DI, 24(SP)
+	// build EXCEPTION_POINTERS {Record, Context} at 32(SP) and pass its
+	// address as sigtrampgo(ep, kind=callbackVEH) — stack slots per sigtramp.
+	MOVL	AX, 32(SP)
+	MOVL	CX, 36(SP)
+	LEAL	32(SP), AX
+	MOVL	AX, 0(SP)
+	MOVL	$const_callbackVEH, CX
+	MOVL	CX, 4(SP)
+	CALL	runtime·sigtrampgo(SB)
+	MOVL	8(SP), AX		// disposition (return slot, per sigtramp)
+	// restore callee-saved registers
+	MOVL	24(SP), DI
+	MOVL	20(SP), SI
+	MOVL	16(SP), BP
+	MOVL	28(SP), BX
+	ADDL	$40, SP
+	RET				// cdecl: dispatcher pops the four args
+search:
+	MOVL	$1, AX			// ExceptionContinueSearch
+	RET
+
 // Trampoline to resume execution from exception handler.
 // This is part of the control flow guard workaround.
 // It switches stacks and jumps to the continuation address.
@@ -162,6 +216,19 @@ TEXT tstart<>(SB),NOSPLIT,$8-4
 	MOVL	DX, g(DI)
 	MOVL	DI, 4(SP)
 	CALL	runtime·setldt(SB) // clobbers CX and DX
+
+	// win98se-fork D-4 (batch 1.5): install this thread's SEH frame (Win98
+	// has no VEH). Registration record {prev, handler} lives in these 8 bytes
+	// below SP; mstart never returns, so SP never rises back over it — it is
+	// reserved for the thread's lifetime. fs:[0] writes are the standard
+	// Win98 SEH mechanism (measured safe on this VM, run 12 — unlike fs:0x60).
+	SUBL	$8, SP
+	MOVL	$·sehtramp(SB), AX
+	MOVL	AX, 4(SP)		// handler
+	XORL	AX, AX
+	MOVL	0(AX)(FS), CX		// old chain head
+	MOVL	CX, 0(SP)		// prev
+	MOVL	SP, 0(AX)(FS)		// fs:[0] = our frame
 
 	// Someday the convention will be D is always cleared.
 	CLD

@@ -38,9 +38,12 @@ func sigresume()
 
 func initExceptionHandler() {
 	// win98se-fork (docs/07 D-4): Win98 has no vectored exception handling —
-	// AddVectoredExceptionHandler removed. Per-thread SEH frames replacing
-	// the VEH path is batch 1.5; until then faults are not caught by Go
-	// (startup + no-panic programs run fine; a real fault goes to the OS).
+	// AddVectoredExceptionHandler removed. Batch 1.5: per-thread SEH frames
+	// are installed at thread birth (_main for m0, tstart for new Ms — see
+	// sys_windows_386.s ·sehtramp), carrying Go's fault handling (nil/AV/
+	// divide-by-zero → sigpanic → panics) on Win98.
+	// SetUnhandledExceptionFilter (exists on Win98) stays as the last-chance
+	// filter for faults Go's SEH chain declines (returns CONTINUE_SEARCH).
 	if GOARCH == "386" {
 		// use SetUnhandledExceptionFilter for windows-386.
 		// note: SetUnhandledExceptionFilter handler won't be called, if debugging.
