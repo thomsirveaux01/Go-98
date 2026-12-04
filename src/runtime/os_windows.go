@@ -39,6 +39,8 @@ const (
 // win98se-fork: _GetQueuedCompletionStatusEx import removed (Win98 lacks it;
 // netpoll stubbed in v1 — see netpoll_windows.go)
 //go:cgo_import_dynamic runtime._GetStdHandle GetStdHandle%1 "kernel32.dll"
+// win98se-fork debug facility (see throwToFile in panic.go): CreateFileA.
+//go:cgo_import_dynamic runtime._CreateFileA CreateFileA%7 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetSystemDirectoryA GetSystemDirectoryA%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetSystemInfo GetSystemInfo%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetThreadContext GetThreadContext%2 "kernel32.dll"
@@ -99,6 +101,7 @@ var (
 	_GetProcAddress,
 	_GetProcessAffinityMask,
 	_GetStdHandle,
+	_CreateFileA,
 	_GetSystemDirectoryA,
 	_GetSystemInfo,
 	_GetThreadContext,
