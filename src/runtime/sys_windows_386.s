@@ -79,38 +79,237 @@ TEXT sigtramp<>(SB),NOSPLIT,$0-0
 TEXT ·sehtramp(SB),NOSPLIT,$0-0
 	// Chain-unwind phases (EH_UNWINDING|EH_EXIT_UNWIND): Go logic must not
 	// run; keep searching so foreign/C-runtime frames unwind normally.
+	// EXCEPTION_RECORD layout: Code@+0, Flags@+4, ExceptionRecord@+8 —
+	// flags are at +4, NOT +8 (fork#15 v1 read +8 and misfired on Win98's
+	// nested-AV records, where ExceptionRecord@+8 is a non-NULL pointer).
+	// win98se-fork batch-1.5 instrumentation (sehDbg, see signal_windows.go):
+	// [0] entry count, [1] guard-passed count, [6] last Code, [7] last Flags.
 	MOVL	4(SP), CX		// Record
-	MOVL	8(CX), CX		// ExceptionFlags
+	ADDL	$1, runtime·sehDbg+0(SB)
+	MOVL	0(CX), AX
+	MOVL	AX, runtime·sehDbg+24(SB)
+	MOVL	4(CX), AX
+	MOVL	AX, runtime·sehDbg+28(SB)
+	MOVL	4(CX), CX		// ExceptionFlags
 	TESTL	$6, CX			// EH_UNWINDING(2) | EH_EXIT_UNWIND(4)
-	JNE		search
+	JNE		unwindph
+	JMP		guard
+unwindph:
+	ADDL	$1, runtime·sehDbg+92(SB)	// [23] unwinding-phase entries (v14)
+	JMP		search
+guard:
 
-	MOVL	4(SP), AX		// Record
-	MOVL	12(SP), CX		// Context
-	SUBL	$40, SP
-	// save callee-saved registers (same discipline as sigtramp)
-	MOVL	BX, 28(SP)
-	MOVL	BP, 16(SP)
-	MOVL	SI, 20(SP)
-	MOVL	DI, 24(SP)
-	// build EXCEPTION_POINTERS {Record, Context} at 32(SP) and pass its
-	// address as sigtrampgo(ep, kind=callbackVEH) — stack slots per sigtramp.
-	MOVL	AX, 32(SP)
-	MOVL	CX, 36(SP)
-	LEAL	32(SP), AX
-	MOVL	AX, 0(SP)
-	MOVL	$const_callbackVEH, CX
-	MOVL	CX, 4(SP)
-	CALL	runtime·sigtrampgo(SB)
-	MOVL	8(SP), AX		// disposition (return slot, per sigtramp)
-	// restore callee-saved registers
-	MOVL	24(SP), DI
-	MOVL	20(SP), SI
-	MOVL	16(SP), BP
-	MOVL	28(SP), BX
-	ADDL	$40, SP
+	// win98se-fork batch-1.5 v6: PURE-ASM handler + pre-armed continuation.
+	// Measured: v4 (Go leg on dedicated 64 KB stack) → process silent death;
+	// v5 (minimal Go probe on that stack) → WHOLE-GUEST hang (~65 % CPU, VMM
+	// level). Entering Go from this handler is fatal on Win98, mechanism
+	// unknown (D7). v6 therefore calls NO Go at all: the only handler action
+	// is the armed-resume — Go pre-records (faultAddr, resumeEip) via
+	// runtime·sehArm before a risky access; on a matching AV we patch
+	// CONTEXT.Eip (+0xB8, ABI measured run 12) to the resume stub and return
+	// CONTINUE_EXECUTION (0). Everything else declines (search). Bare-asm
+	// handlers returned cleanly in every probe to date (run 12, handoff #1).
+	MOVL	runtime·sehInHandler(SB), AX
+	TESTL	AX, AX
+	JNE		nested
+	MOVL	$1, runtime·sehInHandler(SB)
+	MOVL	4(SP), CX			// Record
+	MOVL	12(SP), DX			// Context
+	MOVL	CX, runtime·sehDbg+48(SB)	// [12] last Record ptr
+	MOVL	8(SP), AX
+	MOVL	AX, runtime·sehDbg+52(SB)	// [13] last EstablisherFrame ptr
+	MOVL	DX, runtime·sehDbg+56(SB)	// [14] last Context ptr
+	ADDL	$1, runtime·sehDbg+4(SB)	// [1] guard passed
+
+	// armed-resume check: sehArmed && Record->ExceptionAddress == sehFaultAddr.
+	// v8 FIX (D7): ExceptionAddress is at +0xC (Pietrek MSJ 1997 EXCEPTION_RECORD:
+	// Code@0, Flags@4, RecordPtr@8, Address@C) — v6 read +8 (the nested-record
+	// POINTER), which never equals the fault address → handler always declined
+	// → unhandled AV killed the process. That, not handler-magic, was v6's miss.
+	// v10: record what the handler SEES at every armed decline (dbg[17]=
+	// ExceptionAddress, dbg[18]=faultAddr, dbg[1]=code) — v6's exit-path
+	// behavior suggests the handler DOES run but declines; this proves it and
+	// shows exactly what mismatched.
+	MOVL	runtime·sehArmed(SB), AX
+	TESTL	AX, AX
+	JE		decline
+	MOVL	0xC(CX), AX			// Record->ExceptionAddress (@+0xC)
+	MOVL	AX, runtime·sehDbg+68(SB)	// [17] last seen ExceptionAddress
+	MOVL	0(CX), AX
+	MOVL	AX, runtime·sehDbg+4(SB)	// [1] last seen exception code
+	MOVL	runtime·sehFaultAddr(SB), BX
+	MOVL	BX, runtime·sehDbg+72(SB)	// [18] armed faultAddr
+	CMPL	0xC(CX), BX
+	JNE		decline
+	// HIT: disarm, record, patch Eip, resume at the pre-armed stub.
+	MOVL	$0, runtime·sehArmed(SB)
+	ADDL	$1, runtime·sehDbg+68(SB)	// [17] armed-resume hits
+	MOVL	AX, runtime·sehDbg+72(SB)	// [18] hit ExceptionAddress
+	MOVL	0(CX), AX
+	MOVL	AX, runtime·sehDbg+4(SB)	// [1] reuse: last hit exception CODE
+	MOVL	runtime·sehResumeEip(SB), AX
+	MOVL	AX, 0xB8(DX)			// CONTEXT.Eip = resume stub
+	MOVL	$0, runtime·sehInHandler(SB)
+	XORL	AX, AX			// ExceptionContinueExecution
 	RET				// cdecl: dispatcher pops the four args
+decline:
+	MOVL	$0, runtime·sehInHandler(SB)
+	JMP		search
+nested:
+	ADDL	$1, runtime·sehDbg+60(SB)	// [15] reentry-guard declines
 search:
 	MOVL	$1, AX			// ExceptionContinueSearch
+	RET
+
+// win98se-fork batch-1.5 v8: re-install the SEH chain frame on the CURRENT
+// thread immediately before a risky access. Measured v7: the frame installed
+// at startup is GONE by the time main runs (chain head = foreign record with
+// handler 0 at 0x80fe34) — something during runtime init/DLL loading replaces
+// the chain. sehPush writes our static frame {prev=fs:[0], handler=sehtramp}
+// at fs:[0] and is safe to call repeatedly (idempotent while head==ours).
+// The frame is static BSS — never popped; handler resumes via patched Eip so
+// no unwind ever touches it. NOT thread-safe by design (single-threaded
+// critical path; per-thread frames are the eventual production design).
+//
+//	func sehPush()
+TEXT runtime·sehPush(SB),NOSPLIT,$0
+	MOVL	$·sehtramp(SB), AX
+	MOVL	AX, ·sehFrame+4(SB)	// handler (refresh: image base-fixed, cheap)
+	XORL	AX, AX
+	MOVL	0(AX)(FS), CX		// prev = current fs:[0]
+	MOVL	CX, ·sehFrame+0(SB)
+	LEAL	·sehFrame(SB), CX
+	MOVL	CX, 0(AX)(FS)		// fs:[0] = our frame
+	RET
+
+// static registration record {prev, handler}; see sehPush. WRITABLE (BSS).
+GLOBL ·sehFrame(SB), NOPTR, $8
+
+// win98se-fork batch-1.5 v11: on-stack SEH frame test.
+// Measured v6–v10: static BSS frame installs at fs:[0] (readback confirms),
+// yet sehtramp is NEVER entered — sehDbg guard-passed [1]=0 rules out
+// "ran and declined". Leading hypothesis (D7, unverified): Win98's kernel32
+// dispatcher validates each chain frame lies within the thread's stack
+// bounds and abandons the search at an off-stack frame (consistent with
+// STEP2's recovery flowing through the SetUnhandledExceptionFilter
+// last-chance path while chain frames stay dead).
+//
+// runtime·sehStackRun(faultAddr, riskyFn, resumeAddr uintptr) int32
+//   $24 locals; frame slots (FP-relative after assembler SP adjust):
+//     0(FP)  prev fs:[0] value
+//     4(FP)  handler (= sehtramp)      } the SEH frame itself lives at
+//     8(FP)  saved faultAddr           } SP+0..+7 == {prev, handler}
+//    12(FP)  saved riskyFn
+//    16(FP)  saved resumeAddr
+//   Returns 1 if the armed-resume continuation ran, 0 otherwise.
+//   NOSPLIT throughout: no stack checks on the fault path. riskyFn is called
+//   with the fault address in EAX (see ·riskyRead); its CALL return address
+//   sits on the stack, so when sehtramp patches CONTEXT.Eip to resumeAddr and
+//   the stub RETs, execution lands right after the CALL here.
+// Call layout note: CALL sehArm pushes 4 (return addr), so the callee's
+// FP-relative arg offsets map to OUR locals: faultAddr=8(FP), resume=16(FP),
+// arm=20(FP) — exactly where we place them below.
+TEXT runtime·sehStackRun(SB),NOSPLIT,$24
+	MOVL	faultAddr+48(SP), AX
+	MOVL	AX, 8(SP)
+	MOVL	riskyFn+52(SP), AX
+	TESTL	AX, AX
+	JNE		haverf
+	LEAL	runtime·riskyRead(SB), AX	// default risky fn
+haverf:
+	MOVL	AX, 12(SP)
+	MOVL	resumeAddr+56(SP), AX
+	MOVL	AX, 16(SP)
+	XORL	AX, AX
+	MOVL	AX, 20(SP)		// hit flag = 0 (normal-completion path)
+	CALL	runtime·sehArm(SB)	// arms sehtramp; clobbers AX/CX only
+	XORL	AX, AX
+	MOVL	0(AX)(FS), CX		// prev = fs:[0]
+	MOVL	CX, 0(SP)
+	MOVL	$·sehtramp(SB), CX
+	MOVL	CX, 4(SP)			// handler
+	MOVL	SP, 0(AX)(FS)		// fs:[0] = SP → {prev, handler} ON THE STACK
+	// Resume path (v12, corrected): the stub is frameless (no locals → no
+	// prologue; arm6ResumeHit is a GLOBAL, FP-independent). At fault SP=F-4
+	// (our CALL pushed riskyRead's retaddr = postcall at F-4). Handler patches
+	// CONTEXT.Eip=stub: stub body runs, its RET pops F-4 → postcall with
+	// SP=F — identical to the normal (no-fault) return where riskyRead's RET
+	// pops the same slot. Hit detection: armed-resume counter sehDbg[17]
+	// (sehDbg+68) snapshot before/after in 20(SP).
+	MOVL	runtime·sehDbg+68(SB), AX
+	MOVL	AX, 20(SP)
+	CALL	12(SP)			// riskyFn(faultAddr in EAX) → AV here
+postcall:
+	XORL	AX, AX
+	MOVL	0(SP), CX
+	MOVL	CX, 0(AX)(FS)		// restore fs:[0] = prev
+	MOVL	runtime·sehDbg+68(SB), AX
+	CMPL	20(SP), AX
+	JEQ		nohit
+	MOVL	$1, AX
+	RET
+nohit:
+	XORL	AX, AX
+	RET
+
+// runtime·sehStackRunNoFrame(faultAddr, resumeAddr uintptr) int32 — v14:
+// arm the filter/chain handler, call riskyRead(faultAddr), NO chain frame
+// installed. If the last-chance filter fires and Win98 honors its
+// CONTINUE_EXECUTION, execution resumes at resumeAddr and we return 1.
+TEXT runtime·sehStackRunNoFrame(SB),NOSPLIT,$16
+	// locals 0..12(SP); args at 16(SP)=faultAddr, 20(SP)=resumeAddr
+	MOVL	faultAddr+16(SP), AX
+	MOVL	AX, 0(SP)
+	MOVL	resumeAddr+20(SP), AX
+	MOVL	AX, 4(SP)
+	MOVL	$1, AX
+	MOVL	AX, 8(SP)
+	CALL	runtime·sehArm(SB)
+	MOVL	runtime·sehDbg+68(SB), AX
+	MOVL	AX, 12(SP)		// sehDbg[17] snapshot
+	MOVL	0(SP), AX		// faultAddr in EAX for riskyRead
+	MOVL	$runtime·riskyRead(SB), CX
+	CALL	CX
+nfrpost:
+	XORL	AX, AX
+	MOVL	runtime·sehDbg+68(SB), CX
+	CMPL	12(SP), CX
+	JEQ		nfrmiss
+	MOVL	$1, AX
+nfrmiss:
+	RET
+
+// v11 risky read: fault address in EAX (set by caller before CALL); READS it
+// (AV). NOSPLIT $0 — faulting EIP inside this function; return address (into
+// sehStackRun) is at [ESP] when the AV fires. Return value in EAX.
+TEXT runtime·riskyRead(SB),NOSPLIT,$0
+	MOVL	0(AX), AX
+	RET
+
+// win98se-fork batch-1.5 v7 diagnostic: code address of ·sehtramp, so a
+// probe can identify our frame while walking the SEH chain.
+TEXT runtime·sehTrampAddr(SB),NOSPLIT,$0-4
+	LEAL	·sehtramp(SB), AX
+	MOVL	AX, ret+0(FP)
+	RET
+
+// win98se-fork batch-1.5 v9 diagnostic: address of the static SEH frame.
+TEXT runtime·sehFrameAddr(SB),NOSPLIT,$0-4
+	LEAL	·sehFrame(SB), AX
+	MOVL	AX, ret+0(FP)
+	RET
+
+// win98se-fork batch-1.5 v6: arm/disarm the pure-asm armed-resume.
+//	func sehArm(faultAddr, resumeEip uintptr, arm int32)
+// Go-side entry is REQUIRED to happen outside exception dispatch (normal
+// thread context) — the handler only reads these globals.
+TEXT runtime·sehArm(SB),NOSPLIT,$0
+	MOVL	faultAddr+0(FP), AX
+	MOVL	AX, runtime·sehFaultAddr(SB)
+	MOVL	resumeEip+8(FP), AX
+	MOVL	AX, runtime·sehResumeEip(SB)
+	MOVL	arm+12(FP), AX
+	MOVL	AX, runtime·sehArmed(SB)
 	RET
 
 // Trampoline to resume execution from exception handler.
@@ -119,6 +318,7 @@ search:
 // DX and CX are set above at the end of sigtrampgo
 // in the context that starts executing at sigresume.
 TEXT runtime·sigresume(SB),NOSPLIT,$0
+	ADDL	$1, runtime·sehDbg+36(SB) // [9] win98se-fork probe: did we get here?
 	MOVL	DX, SP
 	JMP	CX
 
@@ -131,10 +331,17 @@ TEXT runtime·firstcontinuetramp(SB),NOSPLIT,$0-0
 	// is never called
 	INT	$3
 
+// win98se-fork batch-1.5 v14a BISECT: stock lastcontinuetramp restored
+// (v12–v14 custom pure-asm filter SUSPECTED of hanging the guest at process
+// startup: v13/v13c/v14 all hung the guest before T16 logged its first line;
+// v12 was the last build that booted+ran normally. v14a keeps every other
+// v14 change — if normal operation returns, the filter tramp is the cause.)
 TEXT runtime·lastcontinuetramp(SB),NOSPLIT,$0-0
 	MOVL	argframe+0(FP), AX
 	MOVL	$const_callbackLastVCH, CX
 	JMP	sigtramp<>(SB)
+
+GLOBL runtime·sehDbgLineBuf(SB), NOPTR, $320
 
 TEXT runtime·callbackasm1(SB),NOSPLIT,$0
 	MOVL	0(SP), AX	// will use to find our callback context
