@@ -54,5 +54,10 @@ func write(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	if overrideWrite != nil {
 		return overrideWrite(fd, noescape(p), n)
 	}
+	// win98se-fork debug facility: mirror console writes to C:\THROW.TXT on
+	// windows (no-op elsewhere) — Win98 DOS boxes scroll fatal output away
+	// and the runtime console write is unpipeable (measured 2026-12-04).
+	// See mirrorWriteToFile in os_windows.go.
+	mirrorWriteToFile(fd, p, n)
 	return write1(fd, p, n)
 }

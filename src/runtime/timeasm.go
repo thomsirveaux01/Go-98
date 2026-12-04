@@ -4,7 +4,9 @@
 
 // Declarations for operating systems implementing time.now directly in assembly.
 
-//go:build !faketime && (windows || (linux && amd64))
+// win98se-fork: windows/386 excluded — time·now asm replaced by the Go
+// implementation in time_win98.go (KUSER_SHARED_DATA is NT-only; see there).
+//go:build !faketime && ((windows && !386) || (linux && amd64))
 
 package runtime
 

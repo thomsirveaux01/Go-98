@@ -195,23 +195,12 @@ TEXT runtime·setldt(SB),NOSPLIT,$0-12
 	MOVL	DX, 0(CX)(FS)
 	RET
 
-TEXT runtime·nanotime1(SB),NOSPLIT,$0-8
-loop:
-	MOVL	(_INTERRUPT_TIME+time_hi1), AX
-	MOVL	(_INTERRUPT_TIME+time_lo), CX
-	MOVL	(_INTERRUPT_TIME+time_hi2), DI
-	CMPL	AX, DI
-	JNE	loop
-
-	// wintime = DI:CX, multiply by 100
-	MOVL	$100, AX
-	MULL	CX
-	IMULL	$100, DI
-	ADDL	DI, DX
-	// wintime*100 = DX:AX
-	MOVL	AX, ret_lo+0(FP)
-	MOVL	DX, ret_hi+4(FP)
-	RET
+// win98se-fork: nanotime1 assembly REMOVED for windows/386. The stock
+// implementation reads KUSER_SHARED_DATA InterruptTime (0x7ffe0008 — see
+// time_windows.h). That page is NT-only and is not mapped on Win9x: the
+// first read faults (measured on the Win98 SE VM, 2026-12-04: AV during
+// ticksType.init → runtime.go:33). The Go implementation in time_win98.go
+// (QueryPerformanceCounter-based) provides runtime·nanotime1 instead.
 
 // This is called from rt0_go, which runs on the system stack
 // using the initial stack allocated by the OS.

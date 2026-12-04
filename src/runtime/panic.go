@@ -1231,36 +1231,16 @@ func cgroup_throw(s string) {
 // Do not remove or change the type signature.
 // See go.dev/issue/67401.
 //
-// win98se-fork debug facility: mirror throw messages to C:\THROW.TXT.
-// The Win98 DOS box scrolls the fatal line away before capture, and the
-// runtime's print writes the console handle directly (unpipeable) — measured
-// 2026-12-04. Raw Win32 only; nosplit-safe (no allocations).
-//go:nosplit
-func throwToFile(s string) {
-	const (
-		genericWrite = 0x40000000
-		createAlways = 2
-		fileAttribute = 0x80
-	)
-	if len(s) > 500 {
-		s = s[:500]
-	}
-	name := [...]byte{'C', ':', '\\', 'T', 'H', 'R', 'O', 'W', '.', 'T', 'X', 'T', 0}
-	h := stdcall(_CreateFileA, uintptr(unsafe.Pointer(&name[0])), genericWrite, 0, 0, createAlways, fileAttribute, 0)
-	if h == ^uintptr(0) { // INVALID_HANDLE_VALUE
-		return
-	}
-	var written [4]byte
-	stdcall(_WriteFile, h, uintptr(unsafe.Pointer(unsafe.SliceData(unsafe.Slice(unsafe.StringData(s), len(s))))), uintptr(len(s)), uintptr(unsafe.Pointer(&written[0])), 0)
-	stdcall(_CloseHandle, h)
-}
+// win98se-fork: the fork#6d throwToFile() hook is superseded by
+// mirrorWriteToFile (os_windows.go, called from write() in time_nofake.go),
+// which captures throw(), fatal() and panic() output alike — fork#6d proved
+// the current failure is a panic path that never enters throw().
 
 //go:linkname throw
 //go:nosplit
 func throw(s string) {
 	// Everything throw does should be recursively nosplit so it
 	// can be called even when it's unsafe to grow the stack.
-	throwToFile(s)
 	systemstack(func() {
 		print("fatal error: ")
 		printindented(s) // logically printpanicval(s), but avoids convTstring write barrier

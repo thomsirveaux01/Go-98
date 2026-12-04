@@ -39,8 +39,10 @@ const (
 // win98se-fork: _GetQueuedCompletionStatusEx import removed (Win98 lacks it;
 // netpoll stubbed in v1 — see netpoll_windows.go)
 //go:cgo_import_dynamic runtime._GetStdHandle GetStdHandle%1 "kernel32.dll"
-// win98se-fork debug facility (see throwToFile in panic.go): CreateFileA.
+// win98se-fork debug facility (see mirrorWriteToFile below): CreateFileA.
 //go:cgo_import_dynamic runtime._CreateFileA CreateFileA%7 "kernel32.dll"
+// win98se-fork: Win98-safe wall clock for time_win98.go.
+//go:cgo_import_dynamic runtime._GetSystemTimeAsFileTime GetSystemTimeAsFileTime%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetSystemDirectoryA GetSystemDirectoryA%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetSystemInfo GetSystemInfo%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetThreadContext GetThreadContext%2 "kernel32.dll"
@@ -102,6 +104,7 @@ var (
 	_GetProcessAffinityMask,
 	_GetStdHandle,
 	_CreateFileA,
+	_GetSystemTimeAsFileTime,
 	_GetSystemDirectoryA,
 	_GetSystemInfo,
 	_GetThreadContext,
@@ -269,6 +272,44 @@ func windows_QueryPerformanceFrequency() int64 {
 	var frequency int64
 	stdcall(_QueryPerformanceFrequency, uintptr(unsafe.Pointer(&frequency)))
 	return frequency
+}
+
+// win98se-fork debug facility: mirror runtime console writes (stderr/stdout
+// fds) to C:\THROW.TXT. The Win98 DOS box scrolls fatal/panic output away
+// before it can be captured, and the runtime writes the console handle
+// directly (unpipeable — measured 2026-12-04: `> file`, `| find`, `| more`
+// all miss it). Hooking runtime.write catches throw(), fatal() and panic()
+// output alike. Raw Win32 only; nosplit-safe (no allocations). Called from
+// write() in time_nofake.go; no-op stub for other GOOS in writeerr_stub.go.
+//
+// throwMirrorHandle states: 0 = not opened yet; ^uintptr(0) = open failed,
+// mirror disabled; otherwise the open file handle (sequential writes append).
+var throwMirrorHandle uintptr
+
+//go:nosplit
+func mirrorWriteToFile(fd uintptr, p unsafe.Pointer, n int32) {
+	if (fd != 1 && fd != 2) || n <= 0 {
+		return
+	}
+	h := throwMirrorHandle
+	if h == 0 {
+		const (
+			genericWrite = 0x40000000
+			createAlways = 2
+			fileAttributeNormal = 0x80
+		)
+		name := [...]byte{'C', ':', '\\', 'T', 'H', 'R', 'O', 'W', '.', 'T', 'X', 'T', 0}
+		h = stdcall(_CreateFileA, uintptr(unsafe.Pointer(&name[0])), genericWrite, 0, 0, createAlways, fileAttributeNormal, 0)
+		if h == ^uintptr(0) { // INVALID_HANDLE_VALUE
+			throwMirrorHandle = h
+			return
+		}
+		throwMirrorHandle = h
+	} else if h == ^uintptr(0) {
+		return
+	}
+	var written [4]byte
+	stdcall(_WriteFile, h, uintptr(p), uintptr(n), uintptr(unsafe.Pointer(&written[0])), 0)
 }
 
 //go:linknamestd cpu_isProcessorFeaturePresent internal/cpu.isProcessorFeaturePresent
