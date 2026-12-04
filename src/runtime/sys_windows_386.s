@@ -212,28 +212,15 @@ loop:
 // This is called from rt0_go, which runs on the system stack
 // using the initial stack allocated by the OS.
 TEXT runtime·wintls(SB),NOSPLIT,$0
-	// Allocate a TLS slot to hold g across calls to external code
-	MOVL	SP, BP
-	MOVL	runtime·_TlsAlloc(SB), AX
-	CALL	AX
-	MOVL	BP, SP
-
-	MOVL	AX, CX	// TLS index
-
-	// Assert that slot is less than 64 so we can use _TEB->TlsSlots
-	CMPL	CX, $64
-	JB	ok
-	// Fallback to the TEB arbitrary pointer.
-	// TODO: don't use the arbitrary pointer (see go.dev/issue/59824)
+	// win98se-fork (docs/07 D-2): Win98's TEB has no TlsSlots array at 0xE10 —
+	// reads return garbage and writes hit VMM-owned memory (measured on VM,
+	// runs 9/12). Store g via the TIB ArbitraryUserPointer (0x14) instead:
+	// measured writable, persists across kernel32 calls, per-thread.
+	// This is stock Go's own TLS_OUT_OF_INDEXES fallback path, made the only
+	// path. TlsAlloc is skipped entirely; all get_tls/set_tls/setldt accesses
+	// go through runtime·tls_g and follow automatically.
+	// SAFETY: the ONLY fs-relative write remaining in the runtime is to 0x14
+	// (setldt) — other fs writes can hard-hang the Win98 VMM (measured, run 11).
 	MOVL	$TEB_ArbitraryPtr, CX
-	JMP	settls
-ok:
-	// Convert the TLS index at CX into
-	// an offset from TEB_TlsSlots.
-	SHLL	$2, CX
-
-	// Save offset from TLS into tls_g.
-	ADDL	$TEB_TlsSlots, CX
-settls:
 	MOVL	CX, runtime·tls_g(SB)
 	RET
