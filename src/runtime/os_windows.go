@@ -32,6 +32,8 @@ const (
 //go:cgo_import_dynamic runtime._GetCurrentThreadId GetCurrentThreadId%0 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetEnvironmentStringsW GetEnvironmentStringsW%0 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetErrorMode GetErrorMode%0 "kernel32.dll"
+// win98se-fork D-3: fs:0x34 garbage on Win98; use the real API
+//go:cgo_import_dynamic runtime._GetLastError GetLastError%0 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetProcAddress GetProcAddress%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetProcessAffinityMask GetProcessAffinityMask%3 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetQueuedCompletionStatusEx GetQueuedCompletionStatusEx%6 "kernel32.dll"
@@ -51,6 +53,8 @@ const (
 //go:cgo_import_dynamic runtime._RtlVirtualUnwind  RtlVirtualUnwind%8 "kernel32.dll"
 //go:cgo_import_dynamic runtime._SetConsoleCtrlHandler SetConsoleCtrlHandler%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._SetErrorMode SetErrorMode%1 "kernel32.dll"
+// win98se-fork D-3: fs:0x34 garbage on Win98; use the real API
+//go:cgo_import_dynamic runtime._SetLastError SetLastError%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._SetEvent SetEvent%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._SetProcessPriorityBoost SetProcessPriorityBoost%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._SetThreadPriority SetThreadPriority%2 "kernel32.dll"
@@ -90,6 +94,7 @@ var (
 	_GetCurrentThreadId,
 	_GetEnvironmentStringsW,
 	_GetErrorMode,
+	_GetLastError,
 	_GetProcAddress,
 	_GetProcessAffinityMask,
 	_GetQueuedCompletionStatusEx,
@@ -109,6 +114,7 @@ var (
 	_RtlVirtualUnwind,
 	_SetConsoleCtrlHandler,
 	_SetErrorMode,
+	_SetLastError,
 	_SetEvent,
 	_SetProcessPriorityBoost,
 	_SetThreadPriority,

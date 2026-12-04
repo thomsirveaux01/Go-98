@@ -40,3 +40,14 @@ func asmstdcall(fn *StdCallInfo)
 func AsmStdCallAddr() uintptr {
 	return abi.FuncPCABI0(asmstdcall)
 }
+
+// win98se-fork (docs/07 D-3): asmstdcall uses the real LastError APIs instead
+// of fs:0x34 (garbage on Win98). Both exist on Win98 SE (proven, run 12).
+//
+//go:cgo_import_dynamic internal/runtime/syscall/windows._SetLastError SetLastError%1 "kernel32.dll"
+//go:cgo_import_dynamic internal/runtime/syscall/windows._GetLastError GetLastError%0 "kernel32.dll"
+
+var (
+	_SetLastError uintptr
+	_GetLastError uintptr
+)

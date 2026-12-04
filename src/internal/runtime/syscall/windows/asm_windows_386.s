@@ -16,8 +16,14 @@ TEXT ·asmstdcall(SB),NOSPLIT,$0-4
 	MOVL	fn+0(FP), BX
 	MOVL	SP, BP	// save stack pointer
 
-	// SetLastError(0).
-	MOVL	$0, 0x34(FS)
+	// SetLastError(0) — win98se-fork (docs/07 D-3): fs:0x34 is garbage on
+	// Win98 (and writing fs-relative memory outside the shim field can hang
+	// the VMM — measured, run 11). Call the real API; the stdcall callee
+	// pops the arg (same arg-passing idiom as below — keeps PUSH/POP balanced).
+	SUBL	$4, SP
+	MOVL	$0, 0(SP)
+	MOVL	·_SetLastError(SB), AX
+	CALL	AX
 
 	MOVL	StdCallInfo_N(BX), CX
 
@@ -45,7 +51,8 @@ docall:
 	MOVL	AX, StdCallInfo_R1(BX)
 	MOVL	DX, StdCallInfo_R2(BX)
 
-	// GetLastError().
-	MOVL	0x34(FS), AX
+	// GetLastError() — win98se-fork (docs/07 D-3): real API, returns in EAX.
+	MOVL	·_GetLastError(SB), AX
+	CALL	AX
 
 	RET

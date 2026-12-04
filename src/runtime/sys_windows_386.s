@@ -11,9 +11,13 @@
 #define TEB_TlsSlots 0xE10
 #define TEB_ArbitraryPtr 0x14
 
-// faster get/set last error
+// get/set last error
+// win98se-fork (docs/07 D-3): fs:0x34 is NOT LastError on Win98 (static VMM
+// pointer — garbage; measured run 12). Call the real GetLastError API instead
+// (exists on Win98; round-trip proven run 12).
 TEXT runtime·getlasterror(SB),NOSPLIT,$0
-	MOVL	0x34(FS), AX
+	MOVL	runtime·_GetLastError(SB), AX
+	CALL	AX
 	MOVL	AX, ret+0(FP)
 	RET
 
