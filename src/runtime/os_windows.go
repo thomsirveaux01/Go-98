@@ -866,9 +866,15 @@ func newosproc0(stacksize uintptr, fn unsafe.Pointer) {
 //go:nowritebarrierrec
 //go:nosplit
 func createThread(stackSize uintptr, fn unsafe.Pointer, arg unsafe.Pointer) (handle uintptr, err uint32) {
+	// win98se-fork: Win9x CreateThread requires a non-NULL lpThreadId
+	// (MSDN: "Windows 95 and Windows 98: This parameter may not be NULL").
+	// Stock Go passes 0 → ERROR_INVALID_PARAMETER (87) on Win98 — measured
+	// in-guest 2026-12-04: "failed to create new OS thread (have 3 already;
+	// errno=87)". Pass a dummy out-param instead.
+	var threadId uint32
 	for tries := range 20 {
 		// We pass 0 for the stack size to use the default for this binary.
-		handle = stdcall_no_g(_CreateThread, 0, stackSize, uintptr(fn), uintptr(arg), 0, 0)
+		handle = stdcall_no_g(_CreateThread, 0, stackSize, uintptr(fn), uintptr(arg), 0, uintptr(unsafe.Pointer(&threadId)))
 		if handle == 0 {
 			err = getlasterror()
 		}
