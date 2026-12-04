@@ -282,7 +282,11 @@ type IMAGE_LOAD_CONFIG_DIRECTORY64 struct {
 }
 
 const (
-	PeMinimumTargetMajorVersion = 10
+	// win98se-fork: 10 -> 4 so the PE declares Windows 98 SE (4.10) compatibility;
+	// stock 10.0 makes the Win98 loader reject the binary (docs/06 blocker #1, docs/07 A.4).
+	// NOTE: this constant also stamps windows/arm64 (stock needs 10.0 there); this fork
+	// targets windows/386 only. Arch-conditional values are a 1.7 cleanup item.
+	PeMinimumTargetMajorVersion = 4
 	PeMinimumTargetMinorVersion = 0
 )
 
