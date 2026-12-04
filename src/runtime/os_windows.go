@@ -925,6 +925,10 @@ func sigblock(exiting bool) {
 // 2=supported.
 var threadHandleDup uint32
 
+// win98se-fork: VirtualQuery-for-stack-base probe state (0=untried,
+// 1=failed→assumed bounds kept, 2=works). See minit.
+var vqStackBase uint32
+
 func minit() {
 	var thandle uintptr
 	if atomic.Load(&threadHandleDup) == 1 {
@@ -972,12 +976,21 @@ func minit() {
 
 	// Query the true stack base from the OS. Currently we're
 	// running on a small assumed stack.
+	// win98se-fork: Win9x VirtualQuery is unreliable and fails here on this
+	// VM (measured errno=0, 2026-12-04, fork#9 THROW.TXT: "VirtualQuery for
+	// stack base failed"). Degrade instead of throwing: keep the 64 KB
+	// assumed g0 bounds set by rt0_go (m0) / tstart (new Ms) — the same size
+	// Go gives every new M's scheduler stack — and print the failure once
+	// (0=untried, 1=failed, 2=works).
 	var mbi windows.MemoryBasicInformation
 	res := stdcall(_VirtualQuery, uintptr(unsafe.Pointer(&mbi)), uintptr(unsafe.Pointer(&mbi)), unsafe.Sizeof(mbi))
 	if res == 0 {
-		print("runtime: VirtualQuery failed; errno=", getlasterror(), "\n")
-		throw("VirtualQuery for stack base failed")
+		if atomic.Cas(&vqStackBase, 0, 1) {
+			print("runtime: VirtualQuery failed; errno=", getlasterror(), " — win98se-fork: keeping assumed g0 stack bounds (64 KB)\n")
+		}
+		return
 	}
+	atomic.Store(&vqStackBase, 2)
 	// The system leaves an 8K PAGE_GUARD region at the bottom of
 	// the stack (in theory VirtualQuery isn't supposed to include
 	// that, but it does). Add an additional 8K of slop for
