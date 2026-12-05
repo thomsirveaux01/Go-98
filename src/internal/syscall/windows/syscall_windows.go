@@ -423,6 +423,14 @@ func ErrorLoadingGetTempPath2() error {
 
 //sys	ProcessPrng(buf []byte) (err error) = bcryptprimitives.ProcessPrng
 
+// win98-fork: ProcessPrngFind reports whether bcryptprimitives.ProcessPrng
+// is loadable (nil) without panicking; the generated wrapper's Addr() panics
+// on missing exports. Used by crypto/internal/sysrand to choose the 9x
+// CryptGenRandom fallback.
+func ProcessPrngFind() error {
+	return procProcessPrng.Find()
+}
+
 type FILE_ID_BOTH_DIR_INFO struct {
 	NextEntryOffset uint32
 	FileIndex       uint32

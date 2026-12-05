@@ -564,7 +564,11 @@ func (c *Certificate) Verify(opts VerifyOptions) ([][]*Certificate, error) {
 	}
 
 	// Use platform verifiers, where available, if Roots is from SystemCertPool.
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+	// win98-fork: getSystemVerifyFlag (root_win9x_gate.go) forces the pure-Go
+	// verifier on Windows 9x, where CryptoAPI chain building hard-kills the
+	// process (measured 2026-12-05: silent process kill inside
+	// CertGetCertificateChain; gate verified live — see docs/06 §9).
+	if !getSystemVerifyFlag() && (runtime.GOOS == "windows" || runtime.GOOS == "darwin" || runtime.GOOS == "ios") {
 		// Don't use the system verifier if the system pool was replaced with a non-system pool,
 		// i.e. if SetFallbackRoots was called with x509usefallbackroots=1.
 		systemPool := systemRootsPool()
