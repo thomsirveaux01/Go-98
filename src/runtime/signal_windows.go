@@ -38,16 +38,21 @@ func sigresume()
 
 func initExceptionHandler() {
 	// win98se-fork (docs/07 D-4): Win98 has no vectored exception handling —
-	// AddVectoredExceptionHandler removed. Batch 1.5: per-thread SEH frames
-	// are installed at thread birth (_main for m0, tstart for new Ms — see
-	// sys_windows_386.s ·sehtramp), carrying Go's fault handling (nil/AV/
-	// divide-by-zero → sigpanic → panics) on Win98.
-	// SetUnhandledExceptionFilter (exists on Win98) stays as the last-chance
-	// filter for faults Go's SEH chain declines (returns CONTINUE_SEARCH).
+	// AddVectoredExceptionHandler removed. Per-thread SEH frames replacing
+	// the VEH path is batch 1.5; until then faults are not caught by Go
+	// (startup + no-panic programs run fine; a real fault goes to the OS).
+	//
+	// win98se-fork OPTION A (2026-12-04, docs/06 §4.7): the 386
+	// SetUnhandledExceptionFilter registration is DISABLED. Measured (v14a):
+	// Win98 never invokes the filter for our PEs anyway; and if it ever did,
+	// our sigtramp could not resume a modified context (control experiment:
+	// the Win98 dispatcher ignores or crashes on patched CONTEXT.Eip).
+	// Hardware faults (nil deref etc.) therefore die deterministically via
+	// the Win98 GPF dialog. Software panics (divide-by-zero, index, map,
+	// type-assert, explicit panic) never touch OS dispatch — full panic /
+	// recover semantics remain intact.
 	if GOARCH == "386" {
-		// use SetUnhandledExceptionFilter for windows-386.
-		// note: SetUnhandledExceptionFilter handler won't be called, if debugging.
-		stdcall(_SetUnhandledExceptionFilter, abi.FuncPCABI0(lastcontinuetramp))
+		// no-op: no OS exception interception on Win98 (option A).
 	} else {
 		stdcall(_AddVectoredContinueHandler, 1, abi.FuncPCABI0(firstcontinuetramp))
 		stdcall(_AddVectoredContinueHandler, 0, abi.FuncPCABI0(lastcontinuetramp))
@@ -108,155 +113,6 @@ const (
 	callbackLastVCH
 )
 
-// win98se-fork batch-1.5 AV-recover instrumentation (temporary): counters
-// incremented by sehtramp (asm) and every decline/handle site. Printed by
-// winthrow as "SEHDBG ...". Delete once the Win98 AV-recover root cause is
-// fixed. Slots:
-//
-//	[0] sehtramp entered        [1] unwind-guard passed
-//	[2] sigtrampgo g==nil       [3] isgoexception=false
-//	[4] handled (CONTINUE_EXEC) [5] lastcontinuehandler entered
-//	[6] last Record.ExceptionCode seen at sehtramp entry
-//	[7] last Record.Flags seen at sehtramp entry
-//	[8] sigtrampgo entered      [9] 386 direct-call taken (was sigresume)
-//	[10] sigpanic entered       [11] 386 direct-resume returned
-//	[12] last Record ptr        [13] last EstablisherFrame ptr
-//	[14] last Context ptr       [15] sehtramp reentry-guard declines
-//	[16] sehProbeGo calls (v5 bisection; unused in v6)
-//	[17] armed-resume hits   [18] last armed-resume fault addr
-//	[19] last-chance filter entries (v12)
-//	[20] last filter exception code
-//	[21] last filter ExceptionAddress
-//	[22] filter armed-resume hits
-var sehDbg [24]uint32
-
-// sehProbeGo is the batch-1.5 bisection probe (v5): the ONLY Go code sehtramp
-// calls this build. It runs on the dedicated handler stack, increments one
-// BSS counter, and declines (CONTINUE_SEARCH). Purpose: distinguish "entering
-// ANY Go function from the Win98 chain handler is fatal" (process still dies
-// silently, no unhandled-filter output) from "Go entry is fine; the fault is
-// deeper in sigtrampgo/exceptionhandler/PushCall/resume" (clean winthrow
-// traceback + exit 2, sehDbg[16]=1).
-//
-//go:nosplit
-func sehProbeGo() int32 {
-	sehDbg[16]++
-	return windows.EXCEPTION_CONTINUE_SEARCH
-}
-
-// win98se-fork batch-1.5: dedicated stack for the SEH chain handler's Go
-// code. Measured 2026-12-04: ANY Go call made from the Win98 chain handler
-// hangs the process (bare-asm probe with the same arg reads returns cleanly;
-// first Go CALL → title bar frozen, no output — consistent with a nested
-// fault/dispatch loop). Leading hypothesis (inference, D7): Win98's
-// dispatcher invokes chain handlers on a small/temporary stack; Go's call
-// depth (sehtramp → sigtrampgo → exceptionhandler, all nosplit but still
-// a few hundred bytes + pushes) overflows it → nested AV → dispatch loop.
-// sehtramp therefore switches SP to the top of this static stack before
-// calling sigtrampgo and restores the saved dispatch-stack SP before RET.
-// sehInHandler is a reentry guard: a second entry while the first is still
-// active means our handler code itself faulted — decline (CONTINUE_SEARCH)
-// instead of looping. sehSavedSP/sehInHandler are globals: safe on Win98
-// because kernel32 serializes exception dispatch (measured 2026-12-04:
-// other threads block in kernel32 during dispatch). If a nested fault ever
-// leaves sehInHandler=1, the process is already headed for the unhandled
-// filter — no recovery path is needed.
-const sehHandlerStackSize = 64 << 10
-
-var (
-	sehHandlerStackData [sehHandlerStackSize]byte // BSS; unused since v6 (kept for v7 experiments)
-	sehHandlerStackTop  uintptr                   // top of data, 8-byte aligned
-	sehSavedSP          uintptr                   // dispatch-stack SP to restore before RET
-	sehInHandler        uint32                    // reentry guard flag
-)
-
-// win98se-fork batch-1.5 v6: pre-armed continuation state, read by the
-// pure-asm sehtramp (see sys_windows_386.s). Set ONLY from normal Go thread
-// context (never during dispatch).
-var (
-	sehArmed     uint32  // 1 = armed
-	sehFaultAddr uintptr // expected Record->ExceptionAddress
-	sehResumeEip uintptr // CONTEXT.Eip value on hit
-)
-
-// sehArm is implemented in sys_windows_386.s (pure asm; no Go frame in
-// the handler at any point).
-func sehArm(faultAddr, resumeEip uintptr, arm int32)
-
-//go:linkname SehArm win98se.SehArm
-func SehArm(faultAddr uintptr, resume uintptr, arm int32) {
-	sehArm(faultAddr, resume, arm)
-}
-
-// sehPush re-installs the SEH chain frame on the calling thread (asm, see
-// sys_windows_386.s sehPush note).
-func sehPush()
-
-//go:linkname SehPush win98se.SehPush
-func SehPush() { sehPush() }
-
-// sehStackRun is the v11 on-stack-frame hypothesis test (asm, see
-// sys_windows_386.s note): installs {prev, sehtramp} as an SEH frame on the
-// actual thread stack, arms armed-resume, calls the runtime's riskyRead on
-// faultAddr, restores fs:[0]. Returns 1 if the continuation ran.
-func sehStackRun(faultAddr, riskyFn, resumeAddr uintptr) int32
-
-//go:linkname SehStackRun win98se.SehStackRun
-func SehStackRun(faultAddr uintptr, riskyFn uintptr, resumeAddr uintptr) int32 {
-	return sehStackRun(faultAddr, riskyFn, resumeAddr)
-}
-
-// sehStackRunNoFrame is the v14 filter-only test: armed AV with NO chain
-// frame installed — exercises the SetUnhandledExceptionFilter path alone.
-func sehStackRunNoFrame(faultAddr, resumeAddr uintptr) int32
-
-//go:linkname SehStackRunNoFrame win98se.SehStackRunNoFrame
-func SehStackRunNoFrame(faultAddr uintptr, resumeAddr uintptr) int32 {
-	return sehStackRunNoFrame(faultAddr, resumeAddr)
-}
-
-// implemented in sys_windows_386.s (LEAL of the asm handler symbol)
-func sehTrampAddr() uintptr
-
-//go:linkname SehTrampAddr win98se.SehTrampAddr
-func SehTrampAddr() uintptr {
-	return sehTrampAddr()
-}
-
-// implemented in sys_windows_386.s (LEAL of the static frame)
-func sehFrameAddr() uintptr
-
-//go:linkname SehFrameAddr win98se.SehFrameAddr
-func SehFrameAddr() uintptr {
-	return sehFrameAddr()
-}
-
-// win98se-fork batch-1.5 debug facility: exposes the SEH instrumentation
-// counters to probes. Pushed to a non-stdlib symbol path so probes can pull
-// it (Go's linkname policy otherwise rejects pulls of runtime symbols from
-// package main). Probe side:
-//
-//	//go:linkname sehDbgSnapFn win98se.SehDbgSnapshot
-//	func sehDbgSnapFn() [24]uint32
-//
-//go:linkname SehDbgSnapshot win98se.SehDbgSnapshot
-func SehDbgSnapshot() (out [24]uint32) {
-	return sehDbg
-}
-
-//go:nosplit
-func sehDbgLine(tag string) {
-	print("SEHDBG ", tag,
-		" ", sehDbg[0], " ", sehDbg[1], " ", sehDbg[2], " ", sehDbg[3],
-		" ", sehDbg[4], " ", sehDbg[5], " code ", hex(sehDbg[6]),
-		" flags ", hex(sehDbg[7]), " sg ", sehDbg[8],
-		" resume ", sehDbg[9], " sigpanic ", sehDbg[10],
-		" directret ", sehDbg[11],
-		" rec ", hex(sehDbg[12]), " frame ", hex(sehDbg[13]),
-		" ctx ", hex(sehDbg[14]), " nested ", sehDbg[15],
-		" probe ", sehDbg[16], "\n")
-}
-
 // sigFetchGSafe is like getg() but without panicking
 // when TLS is not set.
 // Only implemented on windows/386, which is the only
@@ -280,10 +136,8 @@ func sigFetchG() *g {
 //
 //go:nosplit
 func sigtrampgo(ep *windows.ExceptionPointers, kind int) int32 {
-	sehDbg[8]++ // bisection: reached sigtrampgo (before sigFetchG)
 	gp := sigFetchG()
 	if gp == nil {
-		sehDbg[2]++
 		return windows.EXCEPTION_CONTINUE_SEARCH
 	}
 
@@ -314,16 +168,7 @@ func sigtrampgo(ep *windows.ExceptionPointers, kind int) int32 {
 	// TestG0StackOverflow. Any other occurrence should
 	// be treated as a bug.
 	var ret int32
-	if GOARCH == "386" {
-		// win98se-fork D-4 (batch 1.5): call fn DIRECTLY on the current
-		// stack. systemstack()/mcall's g0 stack switch has never run from
-		// an OS exception-dispatch context on Win98 — measured 2026-12-04:
-		// with the stock systemstack path, T16 HUNG inside dispatch (title
-		// bar stayed "T16", no winthrow output). exceptionhandler is
-		// nosplit and does no stack growth, so no switch is required.
-		sehDbg[9]++ // marker: direct-call path taken (replaces sigresume marker on 386)
-		ret = fn(ep.Record, ep.Context, gp)
-	} else if gp != gp.m.g0 {
+	if gp != gp.m.g0 {
 		systemstack(func() {
 			ret = fn(ep.Record, ep.Context, gp)
 		})
@@ -331,25 +176,6 @@ func sigtrampgo(ep *windows.ExceptionPointers, kind int) int32 {
 		ret = fn(ep.Record, ep.Context, gp)
 	}
 	if ret == windows.EXCEPTION_CONTINUE_SEARCH {
-		return ret
-	}
-
-	// win98se-fork D-4 (batch 1.5): on windows/386 (Win98 target) resume
-	// DIRECTLY into the sigpanic0 call exceptionhandler pushed: EIP/ESP are
-	// already patched in the context, ESP stays on the goroutine stack
-	// (measured, run 12: Win98 honors patched EIP with goroutine-stack ESP
-	// and resumes there). The stock sigresume detour below passes the
-	// resume SP/PC through the context's EDX/ECX registers; on Win98 that
-	// dies silently (measured 2026-12-04: handler returned
-	// CONTINUE_EXECUTION, process vanished with zero output — consistent
-	// with the Win98 dispatch epilogue clobbering EDX/ECX around context
-	// restore, so sigresume JMPs to garbage inside VMM → silent kill).
-	if GOARCH == "386" {
-		// NO I/O here: kernel32 is not reentrant during Win98 exception
-		// dispatch — a print()/WriteFile from the handler path BSODed the
-		// guest at BFF87EDF (fatal 0E, system heap) on 2026-12-04. Counters
-		// only; the probe reads them via go:linkname outside dispatch.
-		sehDbg[11]++
 		return ret
 	}
 
@@ -383,13 +209,7 @@ func sigtrampgo(ep *windows.ExceptionPointers, kind int) int32 {
 //
 //go:nosplit
 func exceptionhandler(info *windows.ExceptionRecord, r *windows.Context, gp *g) int32 {
-	sehDbg[6] = uint32(info.ExceptionCode)
-	sehDbg[7] = info.ExceptionFlags
-	// (stage-2 bisection block removed 2026-12-04: full handler now runs on
-	// the dedicated handler stack installed by sehtramp — see
-	// sehHandlerStackData above.)
 	if !isgoexception(info, r) {
-		sehDbg[3]++
 		return windows.EXCEPTION_CONTINUE_SEARCH
 	}
 
@@ -431,7 +251,6 @@ func exceptionhandler(info *windows.ExceptionRecord, r *windows.Context, gp *g) 
 		// Not safe to push the call. Just clobber the frame.
 		r.SetPC(abi.FuncPCABI0(sigpanic0))
 	}
-	sehDbg[4]++
 	return windows.EXCEPTION_CONTINUE_EXECUTION
 }
 
@@ -494,7 +313,6 @@ func firstcontinuehandler(info *windows.ExceptionRecord, r *windows.Context, gp 
 //
 //go:nosplit
 func lastcontinuehandler(info *windows.ExceptionRecord, r *windows.Context, gp *g) int32 {
-	sehDbg[5]++
 	if islibrary || isarchive {
 		// Go DLL/archive has been loaded in a non-go program.
 		// If the exception does not originate from go, the go runtime
@@ -536,7 +354,6 @@ func winthrow(info *windows.ExceptionRecord, r *windows.Context, gp *g) {
 	g0.stackguard1 = g0.stackguard0
 
 	print("Exception ", hex(info.ExceptionCode), " ", hex(info.ExceptionInformation[0]), " ", hex(info.ExceptionInformation[1]), " ", hex(r.PC()), "\n")
-	sehDbgLine("throw")
 
 	print("PC=", hex(r.PC()), "\n")
 	if g0.m.incgo && gp == g0.m.g0 && g0.m.curg != nil {
@@ -565,7 +382,6 @@ func winthrow(info *windows.ExceptionRecord, r *windows.Context, gp *g) {
 }
 
 func sigpanic() {
-	sehDbg[10]++ // counter only — no I/O (may run inside dispatch context)
 	gp := getg()
 	if !canpanic() {
 		throw("unexpected signal during runtime execution")
@@ -605,12 +421,6 @@ func sigpanic() {
 // Following are not implemented.
 
 func initsig(preinit bool) {
-	// win98se-fork batch-1.5: dedicated SEH handler stack top (see
-	// sehHandlerStackData above). The asm entries (_rt0_386_windows/_main)
-	// also set this before rt0_go runs, so the handler is covered even for
-	// faults earlier than initsig; this is the Go-side belt-and-braces.
-	top := uintptr(unsafe.Pointer(&sehHandlerStackData[0])) + sehHandlerStackSize
-	sehHandlerStackTop = top &^ 7
 }
 
 func sigenable(sig uint32) {
