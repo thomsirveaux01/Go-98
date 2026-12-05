@@ -62,19 +62,15 @@ func (fd *netFD) init() error {
 		ret := uint32(0)
 		flag := uint32(0)
 		size := uint32(unsafe.Sizeof(flag))
-		err := syscall.WSAIoctl(fd.pfd.Sysfd, syscall.SIO_UDP_CONNRESET, (*byte)(unsafe.Pointer(&flag)), size, nil, 0, &ret, nil, 0)
-		if err != nil {
-			return wrapSyscallError("wsaioctl", err)
-		}
+		// fork: Win98 ws2_32 may not support these ioctls; they are
+		// optimizations only, so ignore any failure instead of failing Init.
+		_ = syscall.WSAIoctl(fd.pfd.Sysfd, syscall.SIO_UDP_CONNRESET, (*byte)(unsafe.Pointer(&flag)), size, nil, 0, &ret, nil, 0)
 		// Disable reporting of NET_UNREACHABLE errors.
 		// See https://go.dev/issue/68614.
 		ret = 0
 		flag = 0
 		size = uint32(unsafe.Sizeof(flag))
-		err = syscall.WSAIoctl(fd.pfd.Sysfd, windows.SIO_UDP_NETRESET, (*byte)(unsafe.Pointer(&flag)), size, nil, 0, &ret, nil, 0)
-		if err != nil {
-			return wrapSyscallError("wsaioctl", err)
-		}
+		_ = syscall.WSAIoctl(fd.pfd.Sysfd, windows.SIO_UDP_NETRESET, (*byte)(unsafe.Pointer(&flag)), size, nil, 0, &ret, nil, 0)
 	}
 	return nil
 }
@@ -119,65 +115,18 @@ func (fd *netFD) connect(ctx context.Context, la, ra syscall.Sockaddr) (syscall.
 		}
 	}
 
-	if !canUseConnectEx(fd.net) {
-		err := connectFunc(fd.pfd.Sysfd, ra)
-		return nil, os.NewSyscallError("connect", err)
-	}
-	// ConnectEx windows API requires an unconnected, previously bound socket.
-	if la == nil {
-		switch ra.(type) {
-		case *syscall.SockaddrInet4:
-			la = &syscall.SockaddrInet4{}
-		case *syscall.SockaddrInet6:
-			la = &syscall.SockaddrInet6{}
-		default:
-			panic("unexpected type in connect")
-		}
-		if err := syscall.Bind(fd.pfd.Sysfd, la); err != nil {
-			return nil, os.NewSyscallError("bind", err)
-		}
-	}
-
-	var isloopback bool
-	switch ra := ra.(type) {
-	case *syscall.SockaddrInet4:
-		isloopback = ra.Addr[0] == 127
-	case *syscall.SockaddrInet6:
-		isloopback = ra.Addr == [16]byte(IPv6loopback)
-	default:
-		panic("unexpected type in connect")
-	}
-	if isloopback {
-		// This makes ConnectEx() fails faster if the target port on the localhost
-		// is not reachable, instead of waiting for 2s.
-		params := windows.TCP_INITIAL_RTO_PARAMETERS{
-			Rtt:                   windows.TCP_INITIAL_RTO_UNSPECIFIED_RTT, // use the default or overridden by the Administrator
-			MaxSynRetransmissions: 1,                                       // minimum possible value before Windows 10.0.16299
-		}
-		if windows.SupportTCPInitialRTONoSYNRetransmissions() {
-			// In Windows 10.0.16299 TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS makes ConnectEx() fails instantly.
-			params.MaxSynRetransmissions = windows.TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS
-		}
-		var out uint32
-		// Don't abort the connection if WSAIoctl fails, as it is only an optimization.
-		// If it fails reliably, we expect TestDialClosedPortFailFast to detect it.
-		_ = fd.pfd.WSAIoctl(windows.SIO_TCP_INITIAL_RTO, (*byte)(unsafe.Pointer(&params)), uint32(unsafe.Sizeof(params)), nil, 0, &out, nil, 0)
-	}
-
-	// Call ConnectEx API.
-	if err := fd.pfd.ConnectEx(ra); err != nil {
+	// fork: pfd.ConnectEx is now a plain blocking connect + runtime-poller
+	// wait with SO_ERROR verdict (Win98 has no ConnectEx / IOCP).
+	err := fd.pfd.ConnectEx(ra)
+	if err != nil {
 		select {
 		case <-ctx.Done():
 			return nil, mapErr(ctx.Err())
 		default:
-			if _, ok := err.(syscall.Errno); ok {
-				err = os.NewSyscallError("connectex", err)
-			}
-			return nil, err
+			return nil, os.NewSyscallError("connect", err)
 		}
 	}
-	// Refresh socket properties.
-	return nil, os.NewSyscallError("setsockopt", syscall.Setsockopt(fd.pfd.Sysfd, syscall.SOL_SOCKET, syscall.SO_UPDATE_CONNECT_CONTEXT, (*byte)(unsafe.Pointer(&fd.pfd.Sysfd)), int32(unsafe.Sizeof(fd.pfd.Sysfd))))
+	return nil, nil
 }
 
 func (c *conn) writeBuffers(v *Buffers) (int64, error) {
@@ -198,10 +147,8 @@ func (fd *netFD) writeBuffers(buf *Buffers) (int64, error) {
 }
 
 func (fd *netFD) accept() (*netFD, error) {
-	s, rawsa, rsan, errcall, err := fd.pfd.Accept(func() (syscall.Handle, error) {
-		return sysSocket(fd.family, fd.sotype, 0)
-	})
-
+	// fork: pfd.Accept is a plain blocking accept + poller loop.
+	s, rsa, errcall, err := fd.pfd.Accept(nil)
 	if err != nil {
 		if errcall != "" {
 			err = wrapSyscallError(errcall, err)
@@ -209,21 +156,13 @@ func (fd *netFD) accept() (*netFD, error) {
 		return nil, err
 	}
 
-	// Associate our new socket with IOCP.
 	netfd := newFD(s, fd.family, fd.sotype, fd.net)
 	if err := netfd.init(); err != nil {
 		netfd.Close()
 		return nil, err
 	}
 
-	// Get local and peer addr out of AcceptEx buffer.
-	var lrsa, rrsa *syscall.RawSockaddrAny
-	var llen, rlen int32
-	syscall.GetAcceptExSockaddrs((*byte)(unsafe.Pointer(&rawsa[0])),
-		0, rsan, rsan, &lrsa, &llen, &rrsa, &rlen)
-	lsa, _ := lrsa.Sockaddr()
-	rsa, _ := rrsa.Sockaddr()
-
+	lsa, _ := syscall.Getsockname(s)
 	netfd.setAddr(netfd.addrFunc()(lsa), netfd.addrFunc()(rsa))
 	return netfd, nil
 }

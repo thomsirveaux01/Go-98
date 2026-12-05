@@ -1186,11 +1186,131 @@ func NsecToTimespec(nsec int64) (ts Timespec) {
 
 // TODO(brainman): fix all needed for net
 
-func Accept(fd Handle) (nfd Handle, sa Sockaddr, err error) { return 0, nil, EWINDOWS }
-func Recvfrom(fd Handle, p []byte, flags int) (n int, from Sockaddr, err error) {
-	return 0, nil, EWINDOWS
+// win98se-fork #20: Accept/Recvfrom/Sendto/Send/Recv/Ioctlsocket were
+// EWINDOWS stubs (Go's windows net stack used the WSA*/AcceptEx overlapped
+// APIs instead). The Win98 port drives plain non-blocking winsock calls
+// through the runtime poller (fork#19/#20), so these are real wrappers
+// now, in the generated style (SyscallN + errnoErr). Winsock sets the
+// last error; LazyProc.Call surfaces it (measured: 10061 via Connect, T20).
+
+func Accept(fd Handle) (nfd Handle, sa Sockaddr, err error) {
+	var rsa RawSockaddrAny
+	l := int32(unsafe.Sizeof(rsa))
+	r0, _, e1 := SyscallN(procaccept.Addr(),
+		uintptr(fd),
+		uintptr(unsafe.Pointer(&rsa)),
+		uintptr(unsafe.Pointer(&l)),
+	)
+	nfd = Handle(r0)
+	if uintptr(nfd) == ^uintptr(0) {
+		return 0, nil, errnoErr(e1)
+	}
+	sa, err = rsa.Sockaddr()
+	return
 }
-func Sendto(fd Handle, p []byte, flags int, to Sockaddr) (err error)       { return EWINDOWS }
+
+func Recvfrom(fd Handle, p []byte, flags int) (n int, from Sockaddr, err error) {
+	var rsa RawSockaddrAny
+	l := int32(unsafe.Sizeof(rsa))
+	var _p0 *byte
+	if len(p) > 0 {
+		_p0 = &p[0]
+	}
+	r0, _, e1 := SyscallN(procrecvfrom.Addr(),
+		uintptr(fd),
+		uintptr(unsafe.Pointer(_p0)),
+		uintptr(len(p)),
+		uintptr(flags),
+		uintptr(unsafe.Pointer(&rsa)),
+		uintptr(unsafe.Pointer(&l)),
+	)
+	n = int(r0)
+	if n == -1 {
+		return 0, nil, errnoErr(e1)
+	}
+	from, err = rsa.Sockaddr()
+	return
+}
+
+func Sendto(fd Handle, p []byte, flags int, to Sockaddr) (err error) {
+	ptr, n, err := to.sockaddr()
+	if err != nil {
+		return err
+	}
+	var _p0 *byte
+	if len(p) > 0 {
+		_p0 = &p[0]
+	}
+	r0, _, e1 := SyscallN(procsendto.Addr(),
+		uintptr(fd),
+		uintptr(unsafe.Pointer(_p0)),
+		uintptr(len(p)),
+		uintptr(flags),
+		uintptr(ptr),
+		uintptr(n),
+	)
+	if int32(r0) == -1 {
+		return errnoErr(e1)
+	}
+	return nil
+}
+
+// Send wraps the send winsock call (win98se-fork #20).
+func Send(fd Handle, p []byte, flags int) (n int, err error) {
+	var _p0 *byte
+	if len(p) > 0 {
+		_p0 = &p[0]
+	}
+	r0, _, e1 := SyscallN(procsend.Addr(),
+		uintptr(fd),
+		uintptr(unsafe.Pointer(_p0)),
+		uintptr(len(p)),
+		uintptr(flags),
+	)
+	n = int(r0)
+	if n == -1 {
+		return 0, errnoErr(e1)
+	}
+	return n, nil
+}
+
+// Recv wraps the recv winsock call (win98se-fork #20).
+func Recv(fd Handle, p []byte, flags int) (n int, err error) {
+	var _p0 *byte
+	if len(p) > 0 {
+		_p0 = &p[0]
+	}
+	r0, _, e1 := SyscallN(procrecv.Addr(),
+		uintptr(fd),
+		uintptr(unsafe.Pointer(_p0)),
+		uintptr(len(p)),
+		uintptr(flags),
+	)
+	n = int(r0)
+	if n == -1 {
+		return 0, errnoErr(e1)
+	}
+	return n, nil
+}
+
+// Ioctlsocket wraps the ioctlsocket winsock call (win98se-fork #20;
+// used for FIONBIO non-blocking mode at poll.Init).
+func Ioctlsocket(fd Handle, cmd int32, argp *int32) (err error) {
+	// win98se-fork: mask cmd to 32 bits. Measured on Win98: a negative
+	// int32 cmd (FIONBIO 0x8004667E) passed as uintptr(cmd) fails with
+	// WSAEINVAL while the same value as an untyped constant succeeds —
+	// sign-extension must not reach the stack frame.
+	r0, _, e1 := SyscallN(procioctlsocket.Addr(),
+		uintptr(fd),
+		uintptr(uint32(cmd)),
+		uintptr(unsafe.Pointer(argp)),
+	)
+	if int32(r0) == -1 {
+		return errnoErr(e1)
+	}
+	return nil
+}
+
 func SetsockoptTimeval(fd Handle, level, opt int, tv *Timeval) (err error) { return EWINDOWS }
 
 // The Linger struct is wrong but we only noticed after Go 1.

@@ -294,12 +294,15 @@ func mirrorWriteToFile(fd uintptr, p unsafe.Pointer, n int32) {
 	h := throwMirrorHandle
 	if h == 0 {
 		const (
-			genericWrite = 0x40000000
-			createAlways = 2
+			fileAppendData = 0x00000004 // writes always land at EOF
+			shareReadWrite = 0x1 | 0x2  // let uploader tools read the log
+			openAlways     = 4           // append, never truncate: later
+			                             // processes (and uploaders) must
+			                             // see earlier crash dumps.
 			fileAttributeNormal = 0x80
 		)
 		name := [...]byte{'C', ':', '\\', 'T', 'H', 'R', 'O', 'W', '.', 'T', 'X', 'T', 0}
-		h = stdcall(_CreateFileA, uintptr(unsafe.Pointer(&name[0])), genericWrite, 0, 0, createAlways, fileAttributeNormal, 0)
+		h = stdcall(_CreateFileA, uintptr(unsafe.Pointer(&name[0])), fileAppendData, shareReadWrite, 0, openAlways, fileAttributeNormal, 0)
 		if h == ^uintptr(0) { // INVALID_HANDLE_VALUE
 			throwMirrorHandle = h
 			return

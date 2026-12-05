@@ -339,6 +339,55 @@ func (fd *FD) execIO(
 	return int(qty), err
 }
 
+// wsaFIONBIO is the ioctlsocket FIONBIO code (win98se-fork #20; syscall
+// package has no constant for it).
+// Value is negative as int32: 0x8004667E overflows int32 range.
+const wsaFIONBIO int32 = -2147221122 // 0x8004667E
+
+// soError is SOL_SOCKET/SO_ERROR (0x1007); syscall package lacks the constant.
+const soError = 0x1007
+
+// procIoctlsocket is ws2_32!ioctlsocket (win98se-fork #20).
+var procIoctlsocket = syscall.NewLazyDLL("ws2_32.dll").NewProc("ioctlsocket")
+
+// setSockNonblock puts a socket in non-blocking mode via
+// ioctlsocket(FIONBIO). Measured on Win98 (T21 run 8/9): the call only
+// succeeds when the FIONBIO code is an untyped constant literal at the
+// Call site — the same value through an int32 typed const, variable, or
+// function parameter fails with WSAEINVAL (10022). Do not "clean up".
+func setSockNonblock(s syscall.Handle) error {
+	one := int32(1)
+	r, _, e := procIoctlsocket.Call(uintptr(s), 0x8004667E /*FIONBIO*/, uintptr(unsafe.Pointer(&one)))
+	if int32(r) == -1 {
+		return e
+	}
+	return nil
+}
+
+// sockIOLoop is the win98se-fork #20 blocking+runtime-poller socket IO
+// model. Win98 has no overlapped IOCP (fork#14 measured), so sockets are
+// put in non-blocking mode at Init and every socket op retries through
+// the select()-based runtime poller (fork#19) - the unix fd_posix model,
+// proven on this guest by T20. op performs one non-blocking attempt.
+func (fd *FD) sockIOLoop(mode int, op func() (int, error)) (int, error) {
+	for {
+		n, err := op()
+		if err == nil {
+			return n, nil
+		}
+		if errno, ok := err.(syscall.Errno); ok && errno == syscall.WSAEWOULDBLOCK && fd.pd.pollable() {
+			if perr := fd.pd.prepare(mode, fd.isFile); perr != nil {
+				return n, perr
+			}
+			if werr := fd.pd.wait(mode, fd.isFile); werr != nil {
+				return n, werr
+			}
+			continue
+		}
+		return n, err
+	}
+}
+
 // FD is a file descriptor. The net and os packages embed this type in
 // a larger type representing a network connection or OS file.
 type FD struct {
@@ -466,6 +515,17 @@ func (fd *FD) Init(net string, pollable bool) error {
 	// behavior below, as it requires an extra syscall.
 	fd.waitOnSuccess = true
 
+	// win98se-fork: ntdll!NtQueryInformationFile is absent on Win98 and
+	// the generated LazyProc wrapper panics on missing exports
+	// (measured 2026-12-05). Probe first; when absent behave as the
+	// "query failed" path already does below.
+	ntqifAvailable := procNtQueryInformationFileProbe.Find() == nil
+
+	if fd.KeepFileCompletionModes && !ntqifAvailable {
+		fd.waitOnSuccess = false
+		return nil
+	}
+
 	if fd.KeepFileCompletionModes {
 		// Query the existing skip-success mode so we don't wait for a
 		// suppressed completion or skip waiting for an expected one.
@@ -491,22 +551,46 @@ func (fd *FD) Init(net string, pollable bool) error {
 	}
 	fd.associated = true
 
+	// win98se-fork #20: sockets must be non-blocking for the
+	// blocking+poller IO model (sockIOLoop retries via pd.wait).
+	if fd.kind == kindNet {
+		if err := setSockNonblock(fd.Sysfd); err != nil {
+			return err
+		}
+	}
+
 	if !fd.KeepFileCompletionModes {
 		// FILE_SKIP_SET_EVENT_ON_HANDLE is always safe to use. We don't use that feature
 		// and it adds some overhead to the Windows I/O manager.
 		// See https://devblogs.microsoft.com/oldnewthing/20200221-00/?p=103466.
-		modes := uint8(syscall.FILE_SKIP_SET_EVENT_ON_HANDLE)
-		if canSkipCompletionPortOnSuccess(fd.Sysfd, fd.kind == kindNet) {
-			modes |= syscall.FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
-		}
-		if syscall.SetFileCompletionNotificationModes(fd.Sysfd, modes) == nil {
-			if modes&syscall.FILE_SKIP_COMPLETION_PORT_ON_SUCCESS != 0 {
-				fd.waitOnSuccess = false
+		//
+		// win98se-fork: SetFileCompletionNotificationModes is Vista+; on
+		// Win98 the LazyProc wrapper panics (measured 2026-12-05, T21:
+		// "Failed to find SetFileCompletionNotificationModes ... #127"
+		// killed every net.Listen/dial). Probe with Find() (no panic) and
+		// skip — the modes are a pure optimization.
+		if procSetFileCompletionNotificationModesProbe.Find() == nil {
+			modes := uint8(syscall.FILE_SKIP_SET_EVENT_ON_HANDLE)
+			if canSkipCompletionPortOnSuccess(fd.Sysfd, fd.kind == kindNet) {
+				modes |= syscall.FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
+			}
+			if syscall.SetFileCompletionNotificationModes(fd.Sysfd, modes) == nil {
+				if modes&syscall.FILE_SKIP_COMPLETION_PORT_ON_SUCCESS != 0 {
+					fd.waitOnSuccess = false
+				}
 			}
 		}
 	}
 	return nil
 }
+
+// win98se-fork: availability probes for Vista+ kernel32/ntdll exports.
+// LazyProc.Find reports availability without panicking; the generated
+// wrappers call .Addr() which panics when the export is missing.
+var (
+	procSetFileCompletionNotificationModesProbe = syscall.NewLazyDLL("kernel32.dll").NewProc("SetFileCompletionNotificationModes")
+	procNtQueryInformationFileProbe             = syscall.NewLazyDLL("ntdll.dll").NewProc("NtQueryInformationFile")
+)
 
 // DisassociateIOCP disassociates the file handle from the IOCP.
 // The disassociate operation will not succeed if there is any
@@ -630,11 +714,10 @@ func (fd *FD) Read(buf []byte) (int, error) {
 			}
 		}
 	case kindNet:
-		n, err = fd.execIO('r', func(o *operation) (qty uint32, err error) {
-			var flags uint32
-			err = syscall.WSARecv(fd.Sysfd, newWsaBuf(buf), 1, &qty, &flags, &o.o, nil)
-			return qty, err
-		}, pinPtrsFromBuf(buf)...)
+		// win98se-fork #20: plain recv + poller (fork#19), no overlapped.
+		n, err = fd.sockIOLoop('r', func() (int, error) {
+			return syscall.Recv(fd.Sysfd, buf, 0)
+		})
 		if race.Enabled {
 			race.Acquire(unsafe.Pointer(&ioSync))
 		}
@@ -775,18 +858,17 @@ func (fd *FD) ReadFrom(buf []byte) (int, syscall.Sockaddr, error) {
 	}
 	defer fd.readUnlock()
 
-	rsa := newWSARsa()
-	defer wsaRsaPool.Put(rsa)
-	n, err := fd.execIO('r', func(o *operation) (qty uint32, err error) {
-		var flags uint32
-		err = syscall.WSARecvFrom(fd.Sysfd, newWsaBuf(buf), 1, &qty, &flags, &rsa.name, &rsa.namelen, &o.o, nil)
-		return qty, err
-	}, unsafe.SliceData(buf), rsa)
+	// win98se-fork #20: plain recvfrom + poller (fork#19).
+	var sa syscall.Sockaddr
+	n, err := fd.sockIOLoop('r', func() (int, error) {
+		nn, f, e := syscall.Recvfrom(fd.Sysfd, buf, 0)
+		sa = f
+		return nn, e
+	})
 	err = fd.eofError(n, err)
 	if err != nil {
 		return n, nil, err
 	}
-	sa, _ := rsa.name.Sockaddr()
 	return n, sa, nil
 }
 
@@ -803,18 +885,20 @@ func (fd *FD) ReadFromInet4(buf []byte, sa4 *syscall.SockaddrInet4) (int, error)
 	}
 	defer fd.readUnlock()
 
-	rsa := newWSARsa()
-	defer wsaRsaPool.Put(rsa)
-	n, err := fd.execIO('r', func(o *operation) (qty uint32, err error) {
-		var flags uint32
-		err = syscall.WSARecvFrom(fd.Sysfd, newWsaBuf(buf), 1, &qty, &flags, &rsa.name, &rsa.namelen, &o.o, nil)
-		return qty, err
-	}, unsafe.SliceData(buf), rsa)
+	// win98se-fork #20: plain recvfrom + poller (fork#19).
+	var from4 syscall.Sockaddr
+	n, err := fd.sockIOLoop('r', func() (int, error) {
+		nn, f, e := syscall.Recvfrom(fd.Sysfd, buf, 0)
+		from4 = f
+		return nn, e
+	})
 	err = fd.eofError(n, err)
 	if err != nil {
 		return n, err
 	}
-	rawToSockaddrInet4(&rsa.name, sa4)
+	if v, ok := from4.(*syscall.SockaddrInet4); ok && v != nil {
+		*sa4 = *v
+	}
 	return n, err
 }
 
@@ -831,18 +915,20 @@ func (fd *FD) ReadFromInet6(buf []byte, sa6 *syscall.SockaddrInet6) (int, error)
 	}
 	defer fd.readUnlock()
 
-	rsa := newWSARsa()
-	defer wsaRsaPool.Put(rsa)
-	n, err := fd.execIO('r', func(o *operation) (qty uint32, err error) {
-		var flags uint32
-		err = syscall.WSARecvFrom(fd.Sysfd, newWsaBuf(buf), 1, &qty, &flags, &rsa.name, &rsa.namelen, &o.o, nil)
-		return qty, err
-	}, unsafe.SliceData(buf), rsa)
+	// win98se-fork #20: plain recvfrom + poller (fork#19).
+	var from6 syscall.Sockaddr
+	n, err := fd.sockIOLoop('r', func() (int, error) {
+		nn, f, e := syscall.Recvfrom(fd.Sysfd, buf, 0)
+		from6 = f
+		return nn, e
+	})
 	err = fd.eofError(n, err)
 	if err != nil {
 		return n, err
 	}
-	rawToSockaddrInet6(&rsa.name, sa6)
+	if v, ok := from6.(*syscall.SockaddrInet6); ok && v != nil {
+		*sa6 = *v
+	}
 	return n, err
 }
 
@@ -882,10 +968,10 @@ func (fd *FD) Write(buf []byte) (int, error) {
 			if race.Enabled {
 				race.ReleaseMerge(unsafe.Pointer(&ioSync))
 			}
-			n, err = fd.execIO('w', func(o *operation) (qty uint32, err error) {
-				err = syscall.WSASend(fd.Sysfd, newWsaBuf(b), 1, &qty, 0, &o.o, nil)
-				return qty, err
-			}, pinPtrsFromBuf(b)...)
+			// win98se-fork #20: plain send + poller (fork#19).
+			n, err = fd.sockIOLoop('w', func() (int, error) {
+				return syscall.Send(fd.Sysfd, b, 0)
+			})
 		}
 		ntotal += n
 		if ntotal == len(buf) || err != nil {
@@ -900,42 +986,22 @@ func (fd *FD) Write(buf []byte) (int, error) {
 // writeConsole writes len(b) bytes to the console File.
 // It returns the number of bytes written and an error, if any.
 func (fd *FD) writeConsole(b []byte) (int, error) {
+	// win98se-fork #20: WriteConsoleW is NT-only (errno 120 on Win98).
+	// WriteConsoleA takes bytes directly (rendered in the console
+	// codepage); no UTF-16 conversion or partial-rune buffering needed.
 	n := len(b)
-	runes := make([]rune, 0, 256)
-	if len(fd.lastbits) > 0 {
-		b = append(fd.lastbits, b...)
-		fd.lastbits = nil
-
-	}
-	for len(b) >= utf8.UTFMax || utf8.FullRune(b) {
-		r, l := utf8.DecodeRune(b)
-		runes = append(runes, r)
-		b = b[l:]
-	}
-	if len(b) > 0 {
-		fd.lastbits = make([]byte, len(b))
-		copy(fd.lastbits, b)
-	}
-	// syscall.WriteConsole seems to fail, if given large buffer.
-	// So limit the buffer to 16000 characters. This number was
-	// discovered by experimenting with syscall.WriteConsole.
 	const maxWrite = 16000
-	for len(runes) > 0 {
-		m := len(runes)
+	for len(b) > 0 {
+		m := len(b)
 		if m > maxWrite {
 			m = maxWrite
 		}
-		chunk := runes[:m]
-		runes = runes[m:]
-		uint16s := utf16.Encode(chunk)
-		for len(uint16s) > 0 {
-			var written uint32
-			err := syscall.WriteConsole(fd.Sysfd, &uint16s[0], uint32(len(uint16s)), &written, nil)
-			if err != nil {
-				return 0, err
-			}
-			uint16s = uint16s[written:]
+		var written uint32
+		err := syscall.WriteConsoleA(fd.Sysfd, &b[0], uint32(m), &written, nil)
+		if err != nil {
+			return 0, err
 		}
+		b = b[written:]
 	}
 	return n, nil
 }
@@ -1001,15 +1067,26 @@ func (fd *FD) Writev(buf *[][]byte) (int64, error) {
 	if race.Enabled {
 		race.ReleaseMerge(unsafe.Pointer(&ioSync))
 	}
-	bufs := newWSABufs(buf)
-	defer freeWSABufs(bufs)
-	n, err := fd.execIO('w', func(o *operation) (qty uint32, err error) {
-		err = syscall.WSASend(fd.Sysfd, &(*bufs)[0], uint32(len(*bufs)), &qty, 0, &o.o, nil)
-		return qty, err
-	})
-	TestHookDidWritev(n)
-	consume(buf, int64(n))
-	return int64(n), err
+	// win98se-fork #20: send each buffer in turn + poller (WSASend
+	// scatter-gather retired with overlapped IO).
+	ntotal := 0
+	for _, b := range *buf {
+		for len(b) > 0 {
+			n, err := fd.sockIOLoop('w', func() (int, error) {
+				return syscall.Send(fd.Sysfd, b, 0)
+			})
+			ntotal += n
+			if err != nil {
+				TestHookDidWritev(ntotal)
+				consume(buf, int64(ntotal))
+				return int64(ntotal), err
+			}
+			b = b[n:]
+		}
+	}
+	TestHookDidWritev(ntotal)
+	consume(buf, int64(ntotal))
+	return int64(ntotal), nil
 }
 
 // WriteTo wraps the sendto network call.
@@ -1019,32 +1096,30 @@ func (fd *FD) WriteTo(buf []byte, sa syscall.Sockaddr) (int, error) {
 	}
 	defer fd.writeUnlock()
 
-	if len(buf) == 0 {
-		// handle zero-byte payload
-		n, err := fd.execIO('w', func(o *operation) (qty uint32, err error) {
-			err = syscall.WSASendto(fd.Sysfd, &syscall.WSABuf{}, 1, &qty, 0, sa, &o.o, nil)
-			return qty, err
-		})
-		return n, err
-	}
-
+	// win98se-fork #20: plain sendto + poller (fork#19). A datagram is
+	// sent whole or not at all; the loop also covers stream partial
+	// sends and the zero-byte payload case.
 	ntotal := 0
-	for len(buf) > 0 {
+	for {
 		b := buf
 		if len(b) > maxRW {
 			b = b[:maxRW]
 		}
-		n, err := fd.execIO('w', func(o *operation) (qty uint32, err error) {
-			err = syscall.WSASendto(fd.Sysfd, newWsaBuf(b), 1, &qty, 0, sa, &o.o, nil)
-			return qty, err
-		}, unsafe.SliceData(b))
-		ntotal += int(n)
+		n, err := fd.sockIOLoop('w', func() (int, error) {
+			if e := syscall.Sendto(fd.Sysfd, b, 0, sa); e != nil {
+				return 0, e
+			}
+			return len(b), nil
+		})
+		ntotal += n
 		if err != nil {
 			return ntotal, err
 		}
 		buf = buf[n:]
+		if len(buf) == 0 {
+			return ntotal, nil
+		}
 	}
-	return ntotal, nil
 }
 
 // WriteToInet4 is WriteTo, specialized for syscall.SockaddrInet4.
@@ -1054,32 +1129,28 @@ func (fd *FD) WriteToInet4(buf []byte, sa4 *syscall.SockaddrInet4) (int, error) 
 	}
 	defer fd.writeUnlock()
 
-	if len(buf) == 0 {
-		// handle zero-byte payload
-		n, err := fd.execIO('w', func(o *operation) (qty uint32, err error) {
-			err = windows.WSASendtoInet4(fd.Sysfd, &syscall.WSABuf{}, 1, &qty, 0, sa4, &o.o, nil)
-			return qty, err
-		})
-		return n, err
-	}
-
+	// win98se-fork #20: plain sendto + poller (fork#19).
 	ntotal := 0
-	for len(buf) > 0 {
+	for {
 		b := buf
 		if len(b) > maxRW {
 			b = b[:maxRW]
 		}
-		n, err := fd.execIO('w', func(o *operation) (qty uint32, err error) {
-			err = windows.WSASendtoInet4(fd.Sysfd, newWsaBuf(b), 1, &qty, 0, sa4, &o.o, nil)
-			return qty, err
-		}, unsafe.SliceData(b))
-		ntotal += int(n)
+		n, err := fd.sockIOLoop('w', func() (int, error) {
+			if e := syscall.Sendto(fd.Sysfd, b, 0, sa4); e != nil {
+				return 0, e
+			}
+			return len(b), nil
+		})
+		ntotal += n
 		if err != nil {
 			return ntotal, err
 		}
 		buf = buf[n:]
+		if len(buf) == 0 {
+			return ntotal, nil
+		}
 	}
-	return ntotal, nil
 }
 
 // WriteToInet6 is WriteTo, specialized for syscall.SockaddrInet6.
@@ -1089,101 +1160,93 @@ func (fd *FD) WriteToInet6(buf []byte, sa6 *syscall.SockaddrInet6) (int, error) 
 	}
 	defer fd.writeUnlock()
 
-	if len(buf) == 0 {
-		// handle zero-byte payload
-		n, err := fd.execIO('w', func(o *operation) (qty uint32, err error) {
-			err = windows.WSASendtoInet6(fd.Sysfd, &syscall.WSABuf{}, 1, &qty, 0, sa6, &o.o, nil)
-			return qty, err
-		})
-		return n, err
-	}
-
+	// win98se-fork #20: plain sendto + poller (fork#19).
 	ntotal := 0
-	for len(buf) > 0 {
+	for {
 		b := buf
 		if len(b) > maxRW {
 			b = b[:maxRW]
 		}
-		n, err := fd.execIO('w', func(o *operation) (qty uint32, err error) {
-			err = windows.WSASendtoInet6(fd.Sysfd, newWsaBuf(b), 1, &qty, 0, sa6, &o.o, nil)
-			return qty, err
-		}, unsafe.SliceData(b))
-		ntotal += int(n)
+		n, err := fd.sockIOLoop('w', func() (int, error) {
+			if e := syscall.Sendto(fd.Sysfd, b, 0, sa6); e != nil {
+				return 0, e
+			}
+			return len(b), nil
+		})
+		ntotal += n
 		if err != nil {
 			return ntotal, err
 		}
 		buf = buf[n:]
+		if len(buf) == 0 {
+			return ntotal, nil
+		}
 	}
-	return ntotal, nil
 }
 
 // Call ConnectEx. This doesn't need any locking, since it is only
 // called when the descriptor is first created. This is here rather
 // than in the net package so that it can use fd.wop.
 func (fd *FD) ConnectEx(ra syscall.Sockaddr) error {
-	_, err := fd.execIO('w', func(o *operation) (uint32, error) {
-		return 0, ConnectExFunc(fd.Sysfd, ra, nil, 0, nil, &o.o)
-	})
-	return err
+	// win98se-fork #20: ConnectEx is XP+; plain non-blocking connect +
+	// poller wait for writability + SO_ERROR verdict (unix model,
+	// fork#19 poller). Name kept for the net package call site.
+	err := syscall.Connect(fd.Sysfd, ra)
+	if err == nil || err == syscall.WSAEISCONN {
+		return nil
+	}
+	errno, ok := err.(syscall.Errno)
+	if !ok || errno != syscall.WSAEWOULDBLOCK || !fd.pd.pollable() {
+		return err
+	}
+	if perr := fd.pd.prepare('w', fd.isFile); perr != nil {
+		return perr
+	}
+	if werr := fd.pd.wait('w', fd.isFile); werr != nil {
+		return werr
+	}
+	var v int32
+	l := int32(4)
+	if e := syscall.Getsockopt(fd.Sysfd, syscall.SOL_SOCKET, soError, (*byte)(unsafe.Pointer(&v)), &l); e != nil {
+		return e
+	}
+	if v != 0 {
+		return syscall.Errno(v)
+	}
+	return nil
 }
 
-func (fd *FD) acceptOne(s syscall.Handle, rawsa []syscall.RawSockaddrAny) (string, error) {
-	// Submit accept request.
-	rsan := uint32(unsafe.Sizeof(rawsa[0]))
-	_, err := fd.execIO('r', func(o *operation) (qty uint32, err error) {
-		err = AcceptFunc(fd.Sysfd, s, (*byte)(unsafe.Pointer(&rawsa[0])), 0, rsan, rsan, &qty, &o.o)
-		return qty, err
-
-	})
-	if err != nil {
-		CloseFunc(s)
-		return "acceptex", err
-	}
-
-	// Inherit properties of the listening socket.
-	err = syscall.Setsockopt(s, syscall.SOL_SOCKET, syscall.SO_UPDATE_ACCEPT_CONTEXT, (*byte)(unsafe.Pointer(&fd.Sysfd)), int32(unsafe.Sizeof(fd.Sysfd)))
-	if err != nil {
-		CloseFunc(s)
-		return "setsockopt", err
-	}
-
-	return "", nil
-}
-
-// Accept handles accepting a socket. The sysSocket parameter is used
-// to allocate the net socket.
-func (fd *FD) Accept(sysSocket func() (syscall.Handle, error)) (syscall.Handle, []syscall.RawSockaddrAny, uint32, string, error) {
+// Accept handles accepting a socket. The sysSocket parameter is unused
+// (win98se-fork #20): plain accept returns its own socket; AcceptEx's
+// pre-created-socket trick is retired with overlapped IO.
+func (fd *FD) Accept(sysSocket func() (syscall.Handle, error)) (syscall.Handle, syscall.Sockaddr, string, error) {
 	if err := fd.readLock(); err != nil {
-		return syscall.InvalidHandle, nil, 0, "", err
+		return syscall.InvalidHandle, nil, "", err
 	}
 	defer fd.readUnlock()
-
-	var rawsa [2]syscall.RawSockaddrAny
 	for {
-		s, err := sysSocket()
-		if err != nil {
-			return syscall.InvalidHandle, nil, 0, "", err
-		}
-
-		errcall, err := fd.acceptOne(s, rawsa[:])
+		s, sa, err := syscall.Accept(fd.Sysfd)
 		if err == nil {
-			return s, rawsa[:], uint32(unsafe.Sizeof(rawsa[0])), "", nil
+			return s, sa, "", nil
 		}
-
-		// Sometimes we see WSAECONNRESET and ERROR_NETNAME_DELETED is
-		// returned here. These happen if connection reset is received
-		// before AcceptEx could complete. These errors relate to new
-		// connection, not to AcceptEx, so ignore broken connection and
-		// try AcceptEx again for more connections.
 		errno, ok := err.(syscall.Errno)
 		if !ok {
-			return syscall.InvalidHandle, nil, 0, errcall, err
+			return syscall.InvalidHandle, nil, "accept", err
 		}
 		switch errno {
-		case syscall.ERROR_NETNAME_DELETED, syscall.WSAECONNRESET:
-			// ignore these and try again
+		case syscall.WSAEWOULDBLOCK:
+			// wait via poller (fork#19), then retry
+			if perr := fd.pd.prepare('r', fd.isFile); perr != nil {
+				return syscall.InvalidHandle, nil, "accept", perr
+			}
+			if werr := fd.pd.wait('r', fd.isFile); werr != nil {
+				return syscall.InvalidHandle, nil, "accept", werr
+			}
+		case syscall.ERROR_NETNAME_DELETED, syscall.WSAECONNRESET, syscall.WSAECONNABORTED:
+			// upstream also skips connections broken before accept;
+			// WSAECONNABORTED is the classic Winsock listen-queue reset.
 		default:
-			return syscall.InvalidHandle, nil, 0, errcall, err
+			return syscall.InvalidHandle, nil, "accept", err
 		}
 	}
 }
@@ -1386,20 +1449,19 @@ func (fd *FD) ReadMsg(p []byte, oob []byte, flags int) (int, int, int, syscall.S
 		p = p[:maxRW]
 	}
 
-	rsa := newWSARsa()
-	defer wsaRsaPool.Put(rsa)
-	msg := newWSAMsg(p, oob, flags, rsa)
-	defer freeWSAMsg(msg)
-	n, err := fd.execIO('r', func(o *operation) (qty uint32, err error) {
-		err = windows.WSARecvMsg(fd.Sysfd, msg, &qty, &o.o, nil)
-		return qty, err
-	}, rsa, msg)
-	err = fd.eofError(n, err)
+	// win98se-fork #20: recvfrom replaces WSARecvMsg (no OOB on Win98;
+	// oobn=0, flags=0).
 	var sa syscall.Sockaddr
-	if err == nil {
-		sa, err = msg.Name.Sockaddr()
+	n, err := fd.sockIOLoop('r', func() (int, error) {
+		nn, f, e := syscall.Recvfrom(fd.Sysfd, p, 0)
+		sa = f
+		return nn, e
+	})
+	err = fd.eofError(n, err)
+	if err != nil {
+		return n, 0, 0, nil, err
 	}
-	return n, int(msg.Control.Len), int(msg.Flags), sa, err
+	return n, 0, 0, sa, nil
 }
 
 // ReadMsgInet4 is ReadMsg, but specialized to return a syscall.SockaddrInet4.
@@ -1413,19 +1475,21 @@ func (fd *FD) ReadMsgInet4(p []byte, oob []byte, flags int, sa4 *syscall.Sockadd
 		p = p[:maxRW]
 	}
 
-	rsa := newWSARsa()
-	defer wsaRsaPool.Put(rsa)
-	msg := newWSAMsg(p, oob, flags, rsa)
-	defer freeWSAMsg(msg)
-	n, err := fd.execIO('r', func(o *operation) (qty uint32, err error) {
-		err = windows.WSARecvMsg(fd.Sysfd, msg, &qty, &o.o, nil)
-		return qty, err
-	}, rsa, msg)
+	// win98se-fork #20: recvfrom replaces WSARecvMsg.
+	var from4 syscall.Sockaddr
+	n, err := fd.sockIOLoop('r', func() (int, error) {
+		nn, f, e := syscall.Recvfrom(fd.Sysfd, p, 0)
+		from4 = f
+		return nn, e
+	})
 	err = fd.eofError(n, err)
-	if err == nil {
-		rawToSockaddrInet4(msg.Name, sa4)
+	if err != nil {
+		return n, 0, 0, err
 	}
-	return n, int(msg.Control.Len), int(msg.Flags), err
+	if v, ok := from4.(*syscall.SockaddrInet4); ok && v != nil {
+		*sa4 = *v
+	}
+	return n, 0, 0, err
 }
 
 // ReadMsgInet6 is ReadMsg, but specialized to return a syscall.SockaddrInet6.
@@ -1439,19 +1503,21 @@ func (fd *FD) ReadMsgInet6(p []byte, oob []byte, flags int, sa6 *syscall.Sockadd
 		p = p[:maxRW]
 	}
 
-	rsa := newWSARsa()
-	defer wsaRsaPool.Put(rsa)
-	msg := newWSAMsg(p, oob, flags, rsa)
-	defer freeWSAMsg(msg)
-	n, err := fd.execIO('r', func(o *operation) (qty uint32, err error) {
-		err = windows.WSARecvMsg(fd.Sysfd, msg, &qty, &o.o, nil)
-		return qty, err
-	}, rsa, msg)
+	// win98se-fork #20: recvfrom replaces WSARecvMsg.
+	var from6 syscall.Sockaddr
+	n, err := fd.sockIOLoop('r', func() (int, error) {
+		nn, f, e := syscall.Recvfrom(fd.Sysfd, p, 0)
+		from6 = f
+		return nn, e
+	})
 	err = fd.eofError(n, err)
-	if err == nil {
-		rawToSockaddrInet6(msg.Name, sa6)
+	if err != nil {
+		return n, 0, 0, err
 	}
-	return n, int(msg.Control.Len), int(msg.Flags), err
+	if v, ok := from6.(*syscall.SockaddrInet6); ok && v != nil {
+		*sa6 = *v
+	}
+	return n, 0, 0, err
 }
 
 // WriteMsg wraps the WSASendMsg network call.
@@ -1465,23 +1531,14 @@ func (fd *FD) WriteMsg(p []byte, oob []byte, sa syscall.Sockaddr) (int, int, err
 	}
 	defer fd.writeUnlock()
 
-	var rsa *wsaRsa
-	if sa != nil {
-		rsa = newWSARsa()
-		defer wsaRsaPool.Put(rsa)
-		var err error
-		rsa.namelen, err = sockaddrToRaw(&rsa.name, sa)
-		if err != nil {
-			return 0, 0, err
+	// win98se-fork #20: sendto replaces WSASendMsg (no OOB on Win98).
+	n, err := fd.sockIOLoop('w', func() (int, error) {
+		if e := syscall.Sendto(fd.Sysfd, p, 0, sa); e != nil {
+			return 0, e
 		}
-	}
-	msg := newWSAMsg(p, oob, 0, rsa)
-	defer freeWSAMsg(msg)
-	n, err := fd.execIO('w', func(o *operation) (qty uint32, err error) {
-		err = windows.WSASendMsg(fd.Sysfd, msg, 0, nil, &o.o, nil)
-		return qty, err
-	}, rsa, msg)
-	return n, int(msg.Control.Len), err
+		return len(p), nil
+	})
+	return n, 0, err
 }
 
 // WriteMsgInet4 is WriteMsg specialized for syscall.SockaddrInet4.
@@ -1495,19 +1552,14 @@ func (fd *FD) WriteMsgInet4(p []byte, oob []byte, sa *syscall.SockaddrInet4) (in
 	}
 	defer fd.writeUnlock()
 
-	var rsa *wsaRsa
-	if sa != nil {
-		rsa = newWSARsa()
-		defer wsaRsaPool.Put(rsa)
-		rsa.namelen = sockaddrInet4ToRaw(&rsa.name, sa)
-	}
-	msg := newWSAMsg(p, oob, 0, rsa)
-	defer freeWSAMsg(msg)
-	n, err := fd.execIO('w', func(o *operation) (qty uint32, err error) {
-		err = windows.WSASendMsg(fd.Sysfd, msg, 0, nil, &o.o, nil)
-		return qty, err
-	}, rsa, msg)
-	return n, int(msg.Control.Len), err
+	// win98se-fork #20: sendto replaces WSASendMsg.
+	n, err := fd.sockIOLoop('w', func() (int, error) {
+		if e := syscall.Sendto(fd.Sysfd, p, 0, sa); e != nil {
+			return 0, e
+		}
+		return len(p), nil
+	})
+	return n, 0, err
 }
 
 // WriteMsgInet6 is WriteMsg specialized for syscall.SockaddrInet6.
@@ -1521,19 +1573,14 @@ func (fd *FD) WriteMsgInet6(p []byte, oob []byte, sa *syscall.SockaddrInet6) (in
 	}
 	defer fd.writeUnlock()
 
-	var rsa *wsaRsa
-	if sa != nil {
-		rsa = newWSARsa()
-		defer wsaRsaPool.Put(rsa)
-		rsa.namelen = sockaddrInet6ToRaw(&rsa.name, sa)
-	}
-	msg := newWSAMsg(p, oob, 0, rsa)
-	defer freeWSAMsg(msg)
-	n, err := fd.execIO('w', func(o *operation) (qty uint32, err error) {
-		err = windows.WSASendMsg(fd.Sysfd, msg, 0, nil, &o.o, nil)
-		return qty, err
-	}, rsa, msg)
-	return n, int(msg.Control.Len), err
+	// win98se-fork #20: sendto replaces WSASendMsg.
+	n, err := fd.sockIOLoop('w', func() (int, error) {
+		if e := syscall.Sendto(fd.Sysfd, p, 0, sa); e != nil {
+			return 0, e
+		}
+		return len(p), nil
+	})
+	return n, 0, err
 }
 
 func DupCloseOnExec(fd int) (int, string, error) {

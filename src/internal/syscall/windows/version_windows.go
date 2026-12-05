@@ -34,6 +34,15 @@ type _OSVERSIONINFOEXW struct {
 func getVersionInfo() *_OSVERSIONINFOEXW {
 	info := _OSVERSIONINFOEXW{}
 	info.osVersionInfoSize = uint32(unsafe.Sizeof(info))
+	// win98se-fork: ntdll!RtlGetVersion is absent on Win98 and the
+	// generated wrapper panics on missing exports (measured 2026-12-05:
+	// newTCPConn -> SetKeepAliveConfig -> initTCPKeepAlive -> Version()
+	// panic killed T21). Probe with Find(); when absent return a zeroed
+	// struct (major=0 -> every "major >= N" support check is false,
+	// which is correct for Win98).
+	if err := procRtlGetVersion.Find(); err != nil {
+		return &info
+	}
 	rtlGetVersion(&info)
 	return &info
 }

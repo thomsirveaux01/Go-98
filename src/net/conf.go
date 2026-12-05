@@ -172,8 +172,13 @@ func goosPrefersCgo() bool {
 	// systems did not support the go resolver.
 	// Keep it this way for better compatibility.
 	// Perhaps we can revisit this some day.
-	case "windows", "plan9":
+	case "plan9":
 		return true
+	case "windows":
+		// win98se-fork: the Windows "system" resolver is GetAddrInfoW,
+		// which does not exist on Win98 (NT+ only). Use the pure Go
+		// resolver with the Win98 DNS fallback (dnsconfig_windows.go).
+		return false
 
 	// Darwin pops up annoying dialog boxes if programs try to
 	// do their own DNS requests, so prefer cgo.

@@ -162,6 +162,7 @@ var (
 	procVirtualUnlock                      = modkernel32.NewProc("VirtualUnlock")
 	procWaitForSingleObject                = modkernel32.NewProc("WaitForSingleObject")
 	procWriteConsoleW                      = modkernel32.NewProc("WriteConsoleW")
+	procWriteConsoleA                      = modkernel32.NewProc("WriteConsoleA") // win98se-fork #20: Win9x console has no W variant (errno 120)
 	procWriteFile                          = modkernel32.NewProc("WriteFile")
 	procAcceptEx                           = modmswsock.NewProc("AcceptEx")
 	procGetAcceptExSockaddrs               = modmswsock.NewProc("GetAcceptExSockaddrs")
@@ -183,10 +184,16 @@ var (
 	procWSASend                            = modws2_32.NewProc("WSASend")
 	procWSASendTo                          = modws2_32.NewProc("WSASendTo")
 	procWSAStartup                         = modws2_32.NewProc("WSAStartup")
+	procaccept                             = modws2_32.NewProc("accept") // win98se-fork #20
 	procbind                               = modws2_32.NewProc("bind")
 	procclosesocket                        = modws2_32.NewProc("closesocket")
 	procconnect                            = modws2_32.NewProc("connect")
 	procgethostbyname                      = modws2_32.NewProc("gethostbyname")
+	procioctlsocket                        = modws2_32.NewProc("ioctlsocket") // win98se-fork #20
+	procrecv                               = modws2_32.NewProc("recv")        // win98se-fork #20
+	procrecvfrom                           = modws2_32.NewProc("recvfrom")    // win98se-fork #20
+	procsend                               = modws2_32.NewProc("send")        // win98se-fork #20
+	procsendto                             = modws2_32.NewProc("sendto")      // win98se-fork #20
 	procgetpeername                        = modws2_32.NewProc("getpeername")
 	procgetprotobyname                     = modws2_32.NewProc("getprotobyname")
 	procgetservbyname                      = modws2_32.NewProc("getservbyname")
@@ -1166,6 +1173,17 @@ func WaitForSingleObject(handle Handle, waitMilliseconds uint32) (event uint32, 
 
 func WriteConsole(console Handle, buf *uint16, towrite uint32, written *uint32, reserved *byte) (err error) {
 	r1, _, e1 := SyscallN(procWriteConsoleW.Addr(), uintptr(console), uintptr(unsafe.Pointer(buf)), uintptr(towrite), uintptr(unsafe.Pointer(written)), uintptr(unsafe.Pointer(reserved)))
+	if r1 == 0 {
+		err = errnoErr(e1)
+	}
+	return
+}
+
+// WriteConsoleA is the ANSI console write. win98se-fork #20: Win98
+// implements only the A variant; the W variant returns
+// ERROR_CALL_NOT_IMPLEMENTED (errno 120).
+func WriteConsoleA(console Handle, buf *byte, towrite uint32, written *uint32, reserved *byte) (err error) {
+	r1, _, e1 := SyscallN(procWriteConsoleA.Addr(), uintptr(console), uintptr(unsafe.Pointer(buf)), uintptr(towrite), uintptr(unsafe.Pointer(written)), uintptr(unsafe.Pointer(reserved)))
 	if r1 == 0 {
 		err = errnoErr(e1)
 	}

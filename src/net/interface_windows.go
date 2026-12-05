@@ -16,6 +16,12 @@ import (
 // multiple IP addresses including unicast, anycast and multicast
 // addresses.
 func adapterAddresses() ([]*windows.IpAdapterAddresses, error) {
+	// win98se-fork: GetAdaptersAddresses is XP+; on Win98 the LazyProc
+	// resolution inside the generated wrapper would panic. Fail cleanly
+	// (dnsReadConfig has a Win98 fallback path).
+	if !windows.GetAdaptersAddressesAvailable() {
+		return nil, syscall.ENOSYS
+	}
 	var b []byte
 	l := uint32(15000) // recommended initial size
 	for {

@@ -17,7 +17,11 @@ import (
 // cgoAvailable set to true to indicate that the cgo resolver
 // is available on Windows. Note that on Windows the cgo resolver
 // does not actually use cgo.
-const cgoAvailable = true
+//
+// win98se-fork: the Windows "cgo" resolver is GetAddrInfoW, which does
+// not exist on Win98 (NT+; LazyProc resolution panics). Force the pure
+// Go DNS resolver, which uses dnsReadConfig's Win98 fallback servers.
+const cgoAvailable = false
 
 const (
 	_DNS_ERROR_RCODE_NAME_ERROR = syscall.Errno(9003)

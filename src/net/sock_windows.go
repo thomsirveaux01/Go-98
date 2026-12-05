@@ -5,7 +5,6 @@
 package net
 
 import (
-	"internal/syscall/windows"
 	"os"
 	"syscall"
 )
@@ -18,10 +17,18 @@ func maxListenerBacklog() int {
 }
 
 func sysSocket(family, sotype, proto int) (syscall.Handle, error) {
-	s, err := wsaSocketFunc(int32(family), int32(sotype), int32(proto),
-		nil, 0, windows.WSA_FLAG_OVERLAPPED|windows.WSA_FLAG_NO_HANDLE_INHERIT)
+	// win98se-fork: WSASocketW with WSA_FLAG_NO_HANDLE_INHERIT is
+	// Windows 7+ (returns WSAEINVAL=10022 on Win98; the W variant is an
+	// ERROR_CALL_NOT_IMPLEMENTED stub there anyway). fork#20 sockets are
+	// blocking + runtime-poller (no overlapped), so a plain socket()
+	// with inheritance cleared manually is the equivalent.
+	s, err := syscall.Socket(family, sotype, proto)
 	if err != nil {
 		return syscall.InvalidHandle, os.NewSyscallError("socket", err)
 	}
+	// Best-effort: keep sockets out of child processes (Win98 has no
+	// atomic no-inherit flag; ignore failure).
+	const handleFlagInherit = 0x00000001
+	_ = syscall.SetHandleInformation(s, handleFlagInherit, 0)
 	return s, nil
 }

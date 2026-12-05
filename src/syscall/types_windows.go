@@ -32,6 +32,9 @@ const (
 	WSAENOPROTOOPT            Errno = 10042
 	WSAECONNABORTED           Errno = 10053
 	WSAECONNRESET             Errno = 10054
+	// win98se-fork #20: needed by the poller-driven socket paths.
+	WSAEWOULDBLOCK            Errno = 10035
+	WSAEISCONN                Errno = 10056
 )
 
 const (
