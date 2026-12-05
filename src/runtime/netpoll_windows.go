@@ -2,177 +2,442 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+// win98se-fork #19: select()-based netpoll replaces the NT IOCP
+// implementation. Win9x has no IOCP (CreateIoCompletionPort returns
+// ERROR_CALL_NOT_IMPLEMENTED on this guest, measured fork#14) and no
+// GetQueuedCompletionStatusEx. Winsock2 select() is the classic Win98
+// waiting mechanism (docs/08 phase-2 plan, human-approved).
+//
+// Design mirrors netpoll_aix.go (on-demand arming + wake channel), with
+// two Win98-specific adaptations, both MEASURED on this guest (T20,
+// 2026-12-05):
+//
+//  1. The wake channel is a TCP loopback socketpair (listen/bind/
+//     connect/accept), NOT UDP: Win98's select() is event-based for UDP
+//     and misses datagrams that arrive while no select is pending
+//     (T-B failed, T-B2 passed: pending-at-arrival works, queued-before-
+//     select does not; TCP is state-based and reliable).
+//  2. UDP sockets registered with the poller get a state-based
+//     fallback: when any UDP socket is armed, the select timeout is
+//     capped at udpProbePeriod and every pass probes unreported armed
+//     UDP sockets with ioctlsocket(FIONREAD). Missed-event datagrams
+//     are therefore detected within one probe period (100 ms).
+//
+// Timer integration is native: the select timeout IS the timer
+// deadline; wakeNetPoller -> netpollBreak sends one TCP byte.
+// Level-triggered select + arm-on-wait/clear-on-report gives the
+// edge-like semantics the generic netpoll.go expects (GOOS gate in
+// netpoll.go poll_runtime_pollWait includes windows per this fork).
+//
+// The 64-entry FD_SETSIZE of Winsock select caps the poll list at
+// maxPollFDs user sockets + 1 break socket (docs/08 risk 4).
+
 package runtime
 
 import (
-	"internal/goarch"
 	"internal/runtime/atomic"
-	"internal/runtime/syscall/windows"
 	"unsafe"
 )
 
-// Sources are used to identify the event that created an overlapped entry.
-// The source values are arbitrary. There is no risk of collision with user
-// defined values because the only way to set the key of an overlapped entry
-// is using the iocphandle, which is not accessible to user code.
+// Winsock constants (winsock2.h).
 const (
-	netpollSourceReady = iota + 1
-	netpollSourceBreak
-	netpollSourceTimer
+	_afInet     = 2
+	_sockStream = 1
+	_sockDgram  = 2
+	_ipProtoUDP = 17
+	// 127.0.0.1 in sockaddr_in.sin_addr: NETWORK byte order, i.e. bytes
+	// 7F 00 00 01 in memory = 0x0100007F on little-endian. (First run
+	// used 0x7F000001 = 1.0.0.127 -> bind WSAEADDRNOTAVAIL; fixed the
+	// same day, measured.)
+	_inAddrLoopbk = 0x0100007F
+	_fionbio      = 0x8004667E // ioctlsocket: non-blocking on/off
+	_fionread     = 0x4004667F // ioctlsocket: queued bytes (state-based)
+	_solSocket    = 0xFFFF
+	_soType       = 0x1008
+	_socketError  = ^uintptr(0) // INVALID_SOCKET / SOCKET_ERROR
+	_wsaEINTR     = 10004
+	_ebadf        = 9 // EBADF (unused; distinct codes below replace it)
 )
 
+// udpProbePeriod caps the select timeout when any UDP socket is armed
+// (ns = 100 ms). Bounds the latency of the FIONREAD fallback probe.
+const udpProbePeriod = int64(100000000)
+
+// maxPollFDs is the user-socket cap: Winsock select() fd_set holds
+// FD_SETSIZE=64 sockets; one slot is reserved for the break socket.
+const maxPollFDs = 63
+
 const (
-	// sourceBits is the number of bits needed to represent a source.
-	// 4 bits can hold 16 different sources, which is more than enough.
-	// It is set to a low value so the overlapped entry key can
-	// contain as much bits as possible for the pollDesc pointer.
-	sourceBits  = 4 // 4 bits can hold 16 different sources, which is more than enough.
-	sourceMasks = 1<<sourceBits - 1
+	pdEventRead  = int32(1)
+	pdEventWrite = int32(2)
 )
 
-// packNetpollKey creates a key from a source and a tag.
-// Bits that don't fit in the result are discarded.
-func packNetpollKey(source uint8, pd *pollDesc) uintptr {
-	// TODO: Consider combining the source with pd.fdseq to detect stale pollDescs.
-	if source > (1<<sourceBits)-1 {
-		// Also fail on 64-bit systems, even though it can hold more bits.
-		throw("runtime: source value is too large")
-	}
-	if goarch.PtrSize == 4 {
-		return uintptr(unsafe.Pointer(pd))<<sourceBits | uintptr(source)
-	}
-	return uintptr(taggedPointerPack(unsafe.Pointer(pd), uintptr(source)))
+// rawSockaddrIn is sockaddr_in (16 bytes).
+type rawSockaddrIn struct {
+	family uint16
+	portBE uint16
+	addr   uint32
+	zero   [8]byte
 }
 
-// unpackNetpollSource returns the source packed key.
-func unpackNetpollSource(key uintptr) uint8 {
-	if goarch.PtrSize == 4 {
-		return uint8(key & sourceMasks)
-	}
-	return uint8(taggedPointer(key).tag())
+// winTimeval is Winsock timeval.
+type winTimeval struct {
+	sec  int32
+	usec int32
 }
 
-// pollOperation must be the same as beginning of internal/poll.operation.
-// Keep these in sync.
-type pollOperation struct {
-	// used by windows
-	_ windows.Overlapped
-	// used by netpoll
-	pd   *pollDesc
-	mode int32
+// winFdSet is Winsock fd_set: a COUNTED ARRAY, not a bitmask
+// (measured, docs/04 §11 trap 8).
+type winFdSet struct {
+	count uint32
+	fds   [64]uintptr
 }
 
-// pollOperationFromOverlappedEntry returns the pollOperation contained in
-// e. It can return nil if the entry is not from internal/poll.
-// See go.dev/issue/58870
-func pollOperationFromOverlappedEntry(e *overlappedEntry) *pollOperation {
-	if e.ov == nil {
-		return nil
+func (s *winFdSet) add(fd uintptr) bool {
+	if s.count >= uint32(len(s.fds)) {
+		return false
 	}
-	op := (*pollOperation)(unsafe.Pointer(e.ov))
-	// Check that the key matches the pollDesc pointer.
-	var keyMatch bool
-	if goarch.PtrSize == 4 {
-		keyMatch = e.key&^sourceMasks == uintptr(unsafe.Pointer(op.pd))<<sourceBits
-	} else {
-		keyMatch = (*pollDesc)(taggedPointer(e.key).pointer()) == op.pd
-	}
-	if !keyMatch {
-		return nil
-	}
-	return op
+	s.fds[s.count] = fd
+	s.count++
+	return true
 }
 
-// overlappedEntry contains the information returned by a call to GetQueuedCompletionStatusEx.
-// https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-overlapped_entry
-type overlappedEntry struct {
-	key      uintptr
-	ov       *windows.Overlapped
-	internal uintptr
-	qty      uint32
+func fdInSet(s *winFdSet, fd uintptr) bool {
+	for i := uint32(0); i < s.count; i++ {
+		if s.fds[i] == fd {
+			return true
+		}
+	}
+	return false
 }
 
 var (
-	iocphandle uintptr = windows.INVALID_HANDLE_VALUE // completion port io handle
+	// ws2_32 procs resolved at netpollinit (runtime-owned; the syscall
+	// package's LazyDLL path is not reachable from the runtime).
+	netpollSelectOK bool // ws2_32 loaded, break pair up; select mode live
+	pWsaStartup     stdFunction
+	pWsaSocket      stdFunction
+	pWsaBind        stdFunction
+	pWsaGetsockname stdFunction
+	pWsaGetsockopt  stdFunction
+	pWsaIoctl       stdFunction
+	pWsaListen      stdFunction
+	pWsaConnect     stdFunction
+	pWsaAccept      stdFunction
+	pWsaSend        stdFunction
+	pWsaRecv        stdFunction
+	pWsaClosesock   stdFunction
+	pWsaSelect      stdFunction
+	pWsaGetlasterr  stdFunction
+
+	// TCP loopback break channel (socketpair emulated via loopback):
+	// rdwake is the recv end (polled, non-blocking), wrwake the send end.
+	rdwake uintptr
+	wrwake uintptr
+
+	// Poll registry (aix model): fixed array, mutexed; pd.user is the index.
+	pds            [maxPollFDs]*pollDesc
+	pdFDs          [maxPollFDs]uintptr
+	pdEv           [maxPollFDs]int32
+	pdUDP          [maxPollFDs]bool // SOCK_DGRAM: needs FIONREAD fallback
+	pdCount        int
+	mtxpoll        mutex
+	mtxset         mutex
+	pendingUpdates int32
 
 	netpollWakeSig atomic.Uint32 // used to avoid duplicate calls of netpollBreak
 
-	// win98se-fork #14: auto-reset event used to block/wake netpoll when IOCP
-	// is unavailable (Win9x). Non-zero only when netpollinit degraded.
+	// fork#14 fallback: if ws2_32 init fails, keep the auto-reset event
+	// degrade so non-network programs still run (timers only, no sockets).
 	netpollWakeEvent uintptr
 )
 
-// netpollDegraded reports whether netpollinit ran but IOCP was unavailable
-// (Win9x returns ERROR_CALL_NOT_IMPLEMENTED for CreateIoCompletionPort).
-// netpoll then only blocks/wakes via netpollWakeEvent and cannot report
-// ready sockets. Real polling returns with the Phase 2 legacy-GQCS port.
-func netpollDegraded() bool {
-	return iocphandle == windows.INVALID_HANDLE_VALUE && netpollWakeEvent != 0
+// netpollLastError returns the Winsock last-error of the current thread.
+func netpollLastError() int32 {
+	return int32(stdcall(pWsaGetlasterr))
+}
+
+// netpollGetProc resolves a ws2_32 export by ASCII name.
+func netpollGetProc(dll uintptr, name string) stdFunction {
+	var buf [32]byte
+	if len(name) >= len(buf) {
+		return nil
+	}
+	copy(buf[:], name)
+	buf[len(name)] = 0
+	p := stdcall(_GetProcAddress, dll, uintptr(unsafe.Pointer(&buf[0])))
+	if p == 0 {
+		println("runtime: netpoll: ws2_32 export not found: ", name, " errno=", getlasterror())
+		return nil
+	}
+	return stdFunction(unsafe.Pointer(p))
 }
 
 func netpollinit() {
-	iocphandle = stdcall(_CreateIoCompletionPort, windows.INVALID_HANDLE_VALUE, 0, 0, windows.DWORD_MAX)
-	if iocphandle == 0 {
-		// win98se-fork #14: CreateIoCompletionPort is NT-only; Win9x returns
-		// errno 120 (ERROR_CALL_NOT_IMPLEMENTED), measured in-guest. Degrade
-		// instead of throwing: keep iocphandle INVALID and create an auto-reset
-		// event so netpoll can still block and netpollBreak can still wake it.
-		println("runtime: CreateIoCompletionPort failed (errno=", getlasterror(), "); netpoll degraded (win98se-fork)")
-		iocphandle = windows.INVALID_HANDLE_VALUE
-		netpollWakeEvent = stdcall(_CreateEventA, 0, 0, 0, 0) // auto-reset event
-		if netpollWakeEvent == 0 {
-			println("runtime: netpoll degrade: CreateEventA failed (errno=", getlasterror(), ")")
-		}
+	// fork#14 degrade fallback (kept): wake event for timer-only netpoll.
+	netpollWakeEvent = stdcall(_CreateEventA, 0, 0, 0, 0)
+
+	wsname := [...]byte{'w', 's', '2', '_', '3', '2', '.', 'd', 'l', 'l', 0}
+	dll := stdcall(_LoadLibraryA, uintptr(unsafe.Pointer(&wsname[0])))
+	if dll == 0 {
+		println("runtime: netpoll: LoadLibraryA(ws2_32.dll) failed (errno=", getlasterror(), "); netpoll degraded (win98se-fork)")
+		return
 	}
+	fail := func(what string) {
+		println("runtime: netpoll: ", what, " failed (winsock errno=", netpollLastError(), "); netpoll degraded (win98se-fork)")
+		netpollSelectOK = false
+	}
+
+	pWsaStartup = netpollGetProc(dll, "WSAStartup")
+	pWsaSocket = netpollGetProc(dll, "socket")
+	pWsaBind = netpollGetProc(dll, "bind")
+	pWsaGetsockname = netpollGetProc(dll, "getsockname")
+	pWsaGetsockopt = netpollGetProc(dll, "getsockopt")
+	pWsaIoctl = netpollGetProc(dll, "ioctlsocket")
+	pWsaListen = netpollGetProc(dll, "listen")
+	pWsaConnect = netpollGetProc(dll, "connect")
+	pWsaAccept = netpollGetProc(dll, "accept")
+	pWsaSend = netpollGetProc(dll, "send")
+	pWsaRecv = netpollGetProc(dll, "recv")
+	pWsaClosesock = netpollGetProc(dll, "closesocket")
+	pWsaSelect = netpollGetProc(dll, "select")
+	pWsaGetlasterr = netpollGetProc(dll, "WSAGetLastError")
+	if pWsaStartup == nil || pWsaSocket == nil || pWsaBind == nil ||
+		pWsaGetsockname == nil || pWsaGetsockopt == nil || pWsaIoctl == nil ||
+		pWsaListen == nil || pWsaConnect == nil || pWsaAccept == nil ||
+		pWsaSend == nil || pWsaRecv == nil || pWsaClosesock == nil ||
+		pWsaSelect == nil || pWsaGetlasterr == nil {
+		fail("resolve exports")
+		return
+	}
+
+	// Winsock 2.2; accept whatever returns. Harmless if internal/poll
+	// has already called WSAStartup (refcounted). 512-byte WSADATA
+	// (docs/04 §11 trap 11).
+	var wsaData [512]byte
+	if int32(stdcall(pWsaStartup, uintptr(0x202), uintptr(unsafe.Pointer(&wsaData[0])))) != 0 {
+		fail("WSAStartup")
+		return
+	}
+
+	// TCP loopback break pair: ls bind(:0) -> getsockname -> listen ->
+	// wrwake connect -> rdwake accept -> close ls. All instant on
+	// loopback; TCP select is state-based on Win98 (measured).
+	ls := stdcall(pWsaSocket, _afInet, _sockStream, 0)
+	if ls == _socketError {
+		fail("socket(break-listen)")
+		return
+	}
+	sa := rawSockaddrIn{family: _afInet, portBE: 0, addr: _inAddrLoopbk}
+	if stdcall(pWsaBind, ls, uintptr(unsafe.Pointer(&sa)), 16) == _socketError {
+		fail("bind(break-listen)")
+		return
+	}
+	namelen := int32(16)
+	if stdcall(pWsaGetsockname, ls, uintptr(unsafe.Pointer(&sa)), uintptr(unsafe.Pointer(&namelen))) == _socketError {
+		fail("getsockname(break-listen)")
+		return
+	}
+	if stdcall(pWsaListen, ls, 1) == _socketError {
+		fail("listen(break-listen)")
+		return
+	}
+	wrwake = stdcall(pWsaSocket, _afInet, _sockStream, 0)
+	if wrwake == _socketError {
+		fail("socket(wrwake)")
+		return
+	}
+	if stdcall(pWsaConnect, wrwake, uintptr(unsafe.Pointer(&sa)), 16) == _socketError {
+		fail("connect(wrwake)")
+		return
+	}
+	rdwake = stdcall(pWsaAccept, ls, 0, 0)
+	if rdwake == _socketError {
+		fail("accept(rdwake)")
+		return
+	}
+	stdcall(pWsaClosesock, ls)
+	one := int32(1)
+	if stdcall(pWsaIoctl, rdwake, _fionbio, uintptr(unsafe.Pointer(&one))) == _socketError {
+		fail("ioctlsocket(rdwake)")
+		return
+	}
+	if stdcall(pWsaIoctl, wrwake, _fionbio, uintptr(unsafe.Pointer(&one))) == _socketError {
+		fail("ioctlsocket(wrwake)")
+		return
+	}
+
+	netpollSelectOK = true
+	println("runtime: netpoll: select-mode active, TCP break (win98se-fork #19)")
 }
 
 func netpollIsPollDescriptor(fd uintptr) bool {
-	if netpollDegraded() {
+	if !netpollSelectOK {
 		return false
 	}
-	return fd == iocphandle
+	return fd == rdwake || fd == wrwake
 }
 
+// netpollSendBreak sends one byte to rdwake, waking a blocked select.
+func netpollSendBreak() {
+	var b [1]byte
+	stdcall(pWsaSend, wrwake, uintptr(unsafe.Pointer(&b[0])), 1, 0)
+	// Errors are not actionable: a full socket buffer means an earlier
+	// byte is still pending, which will also wake the poller.
+}
+
+// netpollwakeup signals a blocked select that the registry changed
+// (aix pattern; caller holds mtxpoll).
+func netpollwakeup() {
+	if pendingUpdates == 0 {
+		pendingUpdates = 1
+		netpollSendBreak()
+	}
+}
+
+// Distinct netpollopen failure codes (self-diagnostic for tests; the
+// generic layer only cares zero-vs-nonzero, but T-series logs them).
+const (
+	errPollNotInit = int32(101)
+	errPollNotSock = int32(102)
+	errPollFull    = int32(103)
+)
+
 func netpollopen(fd uintptr, pd *pollDesc) int32 {
-	if netpollDegraded() {
-		return 9 // EBADF: sockets cannot be polled while netpoll is degraded
+	if !netpollSelectOK {
+		return errPollNotInit
 	}
-	key := packNetpollKey(netpollSourceReady, pd)
-	if stdcall(_CreateIoCompletionPort, fd, iocphandle, key, 0) == 0 {
-		return int32(getlasterror())
+	// select() only accepts sockets; reject anything else (files) so one
+	// bad fd cannot break the whole select call (WSAENOTSOCK).
+	socktype := int32(0)
+	typelen := int32(4)
+	if stdcall(pWsaGetsockopt, fd, _solSocket, _soType,
+		uintptr(unsafe.Pointer(&socktype)), uintptr(unsafe.Pointer(&typelen))) == _socketError {
+		return errPollNotSock
 	}
+	lock(&mtxpoll)
+	netpollwakeup()
+	lock(&mtxset)
+	unlock(&mtxpoll)
+	if pdCount >= maxPollFDs {
+		unlock(&mtxset)
+		return errPollFull // Winsock select fd_set capacity (docs/08 risk 4)
+	}
+	pd.user = uint32(pdCount)
+	pdFDs[pdCount] = fd
+	pds[pdCount] = pd
+	pdEv[pdCount] = 0
+	pdUDP[pdCount] = socktype == _sockDgram
+	pdCount++
+	unlock(&mtxset)
 	return 0
 }
 
 func netpollclose(fd uintptr) int32 {
-	// nothing to do
+	if !netpollSelectOK {
+		return 0
+	}
+	lock(&mtxpoll)
+	netpollwakeup()
+	lock(&mtxset)
+	unlock(&mtxpoll)
+	for i := 0; i < pdCount; i++ {
+		if pdFDs[i] == fd {
+			pdCount--
+			pdFDs[i] = pdFDs[pdCount]
+			pds[i] = pds[pdCount]
+			pdEv[i] = pdEv[pdCount]
+			pdUDP[i] = pdUDP[pdCount]
+			pds[i].user = uint32(i)
+			pdFDs[pdCount] = 0
+			pds[pdCount] = nil
+			pdEv[pdCount] = 0
+			pdUDP[pdCount] = false
+			break
+		}
+	}
+	unlock(&mtxset)
 	return 0
 }
 
 func netpollarm(pd *pollDesc, mode int) {
-	throw("runtime: unused")
+	if !netpollSelectOK {
+		return
+	}
+	lock(&mtxpoll)
+	netpollwakeup()
+	lock(&mtxset)
+	unlock(&mtxpoll)
+	// mtxset protects us from stale pollDescs (aix comment).
+	if int(pd.user) < pdCount && pds[pd.user] == pd {
+		switch mode {
+		case 'r':
+			pdEv[pd.user] |= pdEventRead
+		case 'w':
+			pdEv[pd.user] |= pdEventWrite
+		}
+	}
+	unlock(&mtxset)
 }
 
+// netpollBreak interrupts a select.
 func netpollBreak() {
 	// Failing to cas indicates there is an in-flight wakeup, so we're done here.
 	if !netpollWakeSig.CompareAndSwap(0, 1) {
 		return
 	}
 
-	if netpollDegraded() {
-		// win98se-fork #14: no IOCP to post to; SetEvent wakes a blocked netpoll.
-		// Auto-reset keeps the signal pending until consumed, so no missed wakeups.
-		if stdcall(_SetEvent, netpollWakeEvent) == 0 {
+	if !netpollSelectOK {
+		// fork#14 degrade: no winsock; SetEvent wakes a blocked netpoll
+		// (auto-reset keeps the signal pending until consumed).
+		if netpollWakeEvent != 0 && stdcall(_SetEvent, netpollWakeEvent) == 0 {
 			netpollWakeSig.Store(0)
 		}
 		return
 	}
 
-	key := packNetpollKey(netpollSourceBreak, nil)
-	if stdcall(_PostQueuedCompletionStatus, iocphandle, 0, key, 0) == 0 {
-		println("runtime: netpoll: PostQueuedCompletionStatus failed (errno=", getlasterror(), ")")
-		throw("runtime: netpoll: PostQueuedCompletionStatus failed")
+	netpollSendBreak()
+}
+
+// netpollDegradedWait implements the fork#14 timer-only fallback: blocks
+// on the wake event, never returns ready goroutines.
+func netpollDegradedWait(delay int64) (gList, int32) {
+	if netpollWakeEvent != 0 {
+		var wait uint32
+		switch {
+		case delay < 0:
+			wait = 0xFFFFFFFF // INFINITE
+		case delay == 0:
+			wait = 0
+		case delay > 1e15:
+			wait = uint32(1e15 / 1e6)
+		case delay < 1e6:
+			wait = 1
+		default:
+			wait = uint32(delay / 1e6)
+		}
+		mp := getg().m
+		if wait != 0 {
+			mp.blocked = true
+		}
+		stdcall(_WaitForSingleObject, netpollWakeEvent, uintptr(wait))
+		if wait != 0 {
+			mp.blocked = false
+		}
+		netpollWakeSig.Store(0)
 	}
+	return gList{}, 0
+}
+
+// netpollUdpProbe reports whether fd (an armed UDP socket) has queued
+// bytes, via state-based FIONREAD. Used when select() (event-based for
+// UDP on Win98) did not report it.
+func netpollUdpProbe(fd uintptr) bool {
+	n := int32(0)
+	if stdcall(pWsaIoctl, fd, _fionread, uintptr(unsafe.Pointer(&n))) == _socketError {
+		return false
+	}
+	return n > 0
 }
 
 // netpoll checks for ready network connections.
@@ -183,172 +448,145 @@ func netpollBreak() {
 // delay < 0: blocks indefinitely
 // delay == 0: does not block, just polls
 // delay > 0: block for up to that many nanoseconds
+//
+//go:nowritebarrierrec
 func netpoll(delay int64) (gList, int32) {
-	if iocphandle == windows.INVALID_HANDLE_VALUE {
-		// win98se-fork #14: degraded mode (netpollinit ran, IOCP unavailable).
-		// Block on the wake event so the scheduler poller does not busy-spin;
-		// never returns ready goroutines. Spurious wakeups are benign; the
-		// auto-reset event holds a pending SetEvent until consumed, matching
-		// the wakeNetPoller contract. Before netpollinit (event == 0) we keep
-		// stock behavior: return immediately with nothing ready.
+	if !netpollSelectOK {
+		// Before netpollinit (or after init failure): keep stock/fork#14
+		// behavior. Return immediately with nothing ready if no event.
 		if netpollWakeEvent != 0 {
-			var wait uint32
-			switch {
-			case delay < 0:
-				wait = windows.INFINITE
-			case delay == 0:
-				wait = 0
-			case delay > 1e15: // ~11.5 days, same cap as IOCP path
-				wait = uint32(1e15 / 1e6)
-			case delay < 1e6:
-				wait = 1
-			default:
-				wait = uint32(delay / 1e6)
-			}
-			mp := getg().m
-			if wait != 0 {
-				mp.blocked = true
-			}
-			stdcall(_WaitForSingleObject, netpollWakeEvent, uintptr(wait))
-			if wait != 0 {
-				mp.blocked = false
-			}
-			netpollWakeSig.Store(0)
+			return netpollDegradedWait(delay)
 		}
 		return gList{}, 0
 	}
 
-	// win98se-fork v1: GetQueuedCompletionStatusEx does not exist on Win98
-	// (import removed; docs/07 D-1). A legacy-GQCS netpoll port is Phase 2
-	// work. Unreachable in Phase 1: netpollinit is never called without the
-	// net package, so iocphandle stays INVALID_HANDLE_VALUE.
-	throw("netpoll: GetQueuedCompletionStatusEx unavailable on Win98 (win98se-fork v1)")
+retry:
+	lock(&mtxpoll)
+	lock(&mtxset)
+	unlock(&mtxpoll)
+	pendingUpdates = 0
 
-	var entries [64]overlappedEntry
-	var wait uint32
-	var toRun gList
-	mp := getg().m
-
-	if delay >= 1e15 {
-		// An arbitrary cap on how long to wait for a timer.
-		// 1e15 ns == ~11.5 days.
-		delay = 1e15
-	}
-
-	if delay > 0 && mp.waitIocpHandle != 0 {
-		// GetQueuedCompletionStatusEx doesn't use a high resolution timer internally,
-		// so we use a separate higher resolution timer associated with a wait completion
-		// packet to wake up the poller. Note that the completion packet can be delivered
-		// to another thread, and the Go scheduler expects netpoll to only block up to delay,
-		// so we still need to use a timeout with GetQueuedCompletionStatusEx.
-		// TODO: Improve the Go scheduler to support non-blocking timers.
-		signaled := netpollQueueTimer(delay)
-		if signaled {
-			// There is a small window between the SetWaitableTimer and the NtAssociateWaitCompletionPacket
-			// where the timer can expire. We can return immediately in this case.
-			return gList{}, 0
+	var rd, wr winFdSet
+	rd.add(rdwake)
+	udpArmed := 0
+	for i := 0; i < pdCount; i++ {
+		if pdEv[i]&pdEventRead != 0 && pdUDP[i] {
+			udpArmed++
+		}
+		switch pdEv[i] {
+		case pdEventRead:
+			rd.add(pdFDs[i])
+		case pdEventWrite:
+			wr.add(pdFDs[i])
+		case pdEventRead | pdEventWrite:
+			rd.add(pdFDs[i])
+			wr.add(pdFDs[i])
 		}
 	}
-	if delay < 0 {
-		wait = windows.INFINITE
-	} else if delay == 0 {
-		wait = 0
-	} else if delay < 1e6 {
-		wait = 1
-	} else {
-		wait = uint32(delay / 1e6)
+	var wrp uintptr
+	if wr.count > 0 {
+		wrp = uintptr(unsafe.Pointer(&wr))
 	}
-	n := len(entries) / int(gomaxprocs)
-	if n < 8 {
-		n = 8
+
+	// Unlike aix we DO poll on delay==0 (select timeout 0 is cheap on
+	// Win98), which avoids starving poller waiters while some M stays
+	// busy and never enters a blocking netpoll.
+	// Cap the wait while UDP sockets are armed so the FIONREAD
+	// fallback bounds the latency of select's missed UDP events.
+	if udpArmed > 0 && delay != 0 && (delay < 0 || delay > udpProbePeriod) {
+		delay = udpProbePeriod
 	}
+	var tv winTimeval
+	var tvp *winTimeval
+	switch {
+	case delay < 0:
+		tvp = nil // INFINITE
+	case delay == 0:
+		tv = winTimeval{}
+		tvp = &tv
+	default:
+		if delay > 1e15 { // ~11.5 days cap
+			delay = 1e15
+		}
+		tv.sec = int32(delay / 1e9)
+		us := (delay % 1e9 + 999) / 1000 // round up, >= 1 us
+		if us == 0 {
+			us = 1
+		}
+		tv.usec = int32(us)
+		tvp = &tv
+	}
+
+	mp := getg().m
 	if delay != 0 {
 		mp.blocked = true
 	}
-	// win98se-fork: reference to _GetQueuedCompletionStatusEx removed (import
-	// gone; Win98 lacks the API). Runtime-unreachable below the throw above;
-	// kept structurally intact for the Phase 2 legacy-GQCS port.
-	_ = wait
-	if false {
+	// select ignores nfds on Windows (pass 0). select rewrites the sets
+	// in place to contain only the ready fds.
+	n := stdcall(pWsaSelect, 0, uintptr(unsafe.Pointer(&rd)), wrp, 0,
+		uintptr(unsafe.Pointer(tvp)))
+	if delay != 0 {
 		mp.blocked = false
-		errno := getlasterror()
-		if errno == windows.WAIT_TIMEOUT {
-			return gList{}, 0
-		}
-		println("runtime: GetQueuedCompletionStatusEx failed (errno=", errno, ")")
-		throw("runtime: netpoll failed")
 	}
-	mp.blocked = false
-	delta := int32(0)
-	for i := 0; i < n; i++ {
-		e := &entries[i]
-		switch unpackNetpollSource(e.key) {
-		case netpollSourceReady:
-			op := pollOperationFromOverlappedEntry(e)
-			if op == nil {
-				// Entry from outside the Go runtime and internal/poll, ignore.
-				continue
-			}
-			// Entry from internal/poll.
-			mode := op.mode
-			if mode != 'r' && mode != 'w' {
-				println("runtime: GetQueuedCompletionStatusEx returned net_op with invalid mode=", mode)
-				throw("runtime: netpoll failed")
-			}
-			delta += netpollready(&toRun, op.pd, mode)
-		case netpollSourceBreak:
-			netpollWakeSig.Store(0)
-			if delay == 0 {
-				// Forward the notification to the blocked poller.
-				netpollBreak()
-			}
-		case netpollSourceTimer:
-			// TODO: We could avoid calling NtCancelWaitCompletionPacket for expired wait completion packets.
-		default:
-			println("runtime: GetQueuedCompletionStatusEx returned net_op with invalid key=", e.key)
-			throw("runtime: netpoll failed")
-		}
-	}
-	return toRun, delta
-}
 
-// netpollQueueTimer queues a timer to wake up the poller after the given delay.
-// It returns true if the timer expired during this call.
-func netpollQueueTimer(delay int64) (signaled bool) {
-	mp := getg().m
-	// A wait completion packet can only be associated with one timer at a time,
-	// so we need to cancel the previous one if it exists. This wouldn't be necessary
-	// if the poller would only be woken up by the timer, in which case the association
-	// would be automatically canceled, but it can also be woken up by other events,
-	// such as a netpollBreak, so we can get to this point with a timer that hasn't
-	// expired yet. In this case, the completion packet can still be picked up by
-	// another thread, so defer the cancellation until it is really necessary.
-	errno := stdcall(_NtCancelWaitCompletionPacket, mp.waitIocpHandle, 1)
-	switch errno {
-	case windows.STATUS_CANCELLED:
-		// STATUS_CANCELLED is returned when the associated timer has already expired,
-		// in which automatically cancels the wait completion packet.
-		fallthrough
-	case windows.STATUS_SUCCESS:
-		dt := -delay / 100 // relative sleep (negative), 100ns units
-		if stdcall(_SetWaitableTimer, mp.waitIocpTimer, uintptr(unsafe.Pointer(&dt)), 0, 0, 0, 0) == 0 {
-			println("runtime: SetWaitableTimer failed; errno=", getlasterror())
-			throw("runtime: netpoll failed")
+	if n == _socketError {
+		errno := netpollLastError()
+		unlock(&mtxset)
+		if errno == _wsaEINTR {
+			// If a timed sleep was interrupted, just return to
+			// recalculate how long we should sleep now.
+			if tvp != nil && (tvp.sec != 0 || tvp.usec != 0) {
+				return gList{}, 0
+			}
+			goto retry
 		}
-		key := packNetpollKey(netpollSourceTimer, nil)
-		if errno := stdcall(_NtAssociateWaitCompletionPacket, mp.waitIocpHandle, iocphandle, mp.waitIocpTimer, key, 0, 0, 0, uintptr(unsafe.Pointer(&signaled))); errno != 0 {
-			println("runtime: NtAssociateWaitCompletionPacket failed; errno=", errno)
-			throw("runtime: netpoll failed")
-		}
-	case windows.STATUS_PENDING:
-		// STATUS_PENDING is returned if the wait operation can't be canceled yet.
-		// This can happen if this thread was woken up by another event, such as a netpollBreak,
-		// and the timer expired just while calling NtCancelWaitCompletionPacket, in which case
-		// this call fails to cancel the association to avoid a race condition.
-		// This is a rare case, so we can just avoid using the high resolution timer this time.
-	default:
-		println("runtime: NtCancelWaitCompletionPacket failed; errno=", errno)
-		throw("runtime: netpoll failed")
+		println("runtime: netpoll: select failed (errno=", errno, " len(pds)=", pdCount, ")")
+		throw("runtime: netpoll: select failed")
 	}
-	return signaled
+
+	var toRun gList
+	delta := int32(0)
+	if n > 0 && fdInSet(&rd, rdwake) {
+		// Drain the break channel. Only consume the wakeup signal when
+		// blocking; a non-blocking poll must leave it pending for the
+		// blocked poller (aix semantics).
+		if delay != 0 {
+			var b [1]byte
+			for {
+				r := stdcall(pWsaRecv, rdwake, uintptr(unsafe.Pointer(&b[0])), 1, 0)
+				if int32(r) <= 0 {
+					break
+				}
+			}
+			netpollWakeSig.Store(0)
+		}
+		n--
+	}
+	for i := 0; i < pdCount; i++ {
+		var mode int32
+		if fdInSet(&rd, pdFDs[i]) {
+			mode += 'r'
+			pdEv[i] &= ^pdEventRead // disarm; re-armed by next pollWait
+		}
+		if fdInSet(&wr, pdFDs[i]) {
+			mode += 'w'
+			pdEv[i] &= ^pdEventWrite
+		}
+		// Win98 UDP fallback: select is event-based for datagrams and
+		// can miss data that arrived while no select was pending
+		// (measured T20 T-B vs T-B2, 2026-12-05). FIONREAD is
+		// state-based; probe armed UDP sockets select did not report.
+		if mode&'r' == 0 && pdEv[i]&pdEventRead != 0 && pdUDP[i] && netpollUdpProbe(pdFDs[i]) {
+			mode += 'r'
+			pdEv[i] &= ^pdEventRead
+		}
+		if mode != 0 {
+			delta += netpollready(&toRun, pds[i], mode)
+			if n > 0 {
+				n--
+			}
+		}
+	}
+	unlock(&mtxset)
+	return toRun, delta
 }
