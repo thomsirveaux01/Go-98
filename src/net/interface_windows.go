@@ -52,6 +52,11 @@ func adapterAddresses() ([]*windows.IpAdapterAddresses, error) {
 // network interfaces. Otherwise it returns a mapping of a specific
 // interface.
 func interfaceTable(ifindex int) ([]Interface, error) {
+	// win98se-fork #25: GetAdaptersAddresses is XP+. On Win9x enumerate the
+	// legacy MIB tables instead (interface_win9x_windows.go).
+	if !windows.GetAdaptersAddressesAvailable() {
+		return win9xInterfaceTable(ifindex)
+	}
 	aas, err := adapterAddresses()
 	if err != nil {
 		return nil, err
@@ -107,6 +112,9 @@ func interfaceTable(ifindex int) ([]Interface, error) {
 // network interfaces. Otherwise it returns addresses for a specific
 // interface.
 func interfaceAddrTable(ifi *Interface) ([]Addr, error) {
+	if !windows.GetAdaptersAddressesAvailable() { // win98se-fork #25
+		return win9xInterfaceAddrTable(ifi)
+	}
 	aas, err := adapterAddresses()
 	if err != nil {
 		return nil, err
@@ -154,6 +162,11 @@ func interfaceAddrTable(ifi *Interface) ([]Addr, error) {
 // interfaceMulticastAddrTable returns addresses for a specific
 // interface.
 func interfaceMulticastAddrTable(ifi *Interface) ([]Addr, error) {
+	// win98se-fork #25: Win9x exports no usable multicast MIB, so report none
+	// rather than failing the whole interface listing.
+	if !windows.GetAdaptersAddressesAvailable() {
+		return nil, nil
+	}
 	aas, err := adapterAddresses()
 	if err != nil {
 		return nil, err

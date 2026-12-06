@@ -326,6 +326,9 @@ func GetACP() (acp uint32) {
 }
 
 func GetComputerNameEx(nameformat uint32, buf *uint16, n *uint32) (err error) {
+	if syscall.IsWin9x() { // win98-fork #23: GetComputerNameExW absent on 9x
+		return win9xGetComputerName(nameformat, buf, n)
+	}
 	r1, _, e1 := syscall.SyscallN(procGetComputerNameExW.Addr(), uintptr(nameformat), uintptr(unsafe.Pointer(buf)), uintptr(unsafe.Pointer(n)))
 	if r1 == 0 {
 		err = errnoErr(e1)
@@ -357,6 +360,9 @@ func GetFileInformationByHandleEx(handle syscall.Handle, class uint32, info *byt
 }
 
 func GetFileSizeEx(handle syscall.Handle, size *int64) (err error) {
+	if syscall.IsWin9x() { // win98-fork #24: GetFileSizeEx absent on 9x
+		return win9xGetFileSize(handle, size)
+	}
 	r1, _, e1 := syscall.SyscallN(procGetFileSizeEx.Addr(), uintptr(handle), uintptr(unsafe.Pointer(size)))
 	if r1 == 0 {
 		err = errnoErr(e1)

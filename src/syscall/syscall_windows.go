@@ -549,6 +549,9 @@ const ptrSize = unsafe.Sizeof(uintptr(0))
 // setFilePointerEx calls SetFilePointerEx.
 // See https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfilepointerex
 func setFilePointerEx(handle Handle, distToMove int64, newFilePointer *int64, whence uint32) error {
+	if isWin9x() { // win98-fork #24: SetFilePointerEx absent on 9x
+		return win9xSetFilePointerEx(handle, distToMove, newFilePointer, whence)
+	}
 	var e1 Errno
 	if unsafe.Sizeof(uintptr(0)) == 8 {
 		_, _, e1 = Syscall6(procSetFilePointerEx.Addr(), 4, uintptr(handle), uintptr(distToMove), uintptr(unsafe.Pointer(newFilePointer)), uintptr(whence), 0, 0)
@@ -667,6 +670,9 @@ func ComputerName() (name string, err error) {
 }
 
 func Ftruncate(fd Handle, length int64) (err error) {
+	if isWin9x() { // win98-fork #26: SetFileInformationByHandle absent on 9x
+		return win9xFtruncate(fd, length)
+	}
 	type _FILE_END_OF_FILE_INFO struct {
 		EndOfFile int64
 	}

@@ -12,19 +12,106 @@ package syscall
 import "unsafe"
 
 var (
-	procCreateFileAWin9x            = win9xKernel32.NewProc("CreateFileA")
-	procGetCurrentDirectoryAWin9x   = win9xKernel32.NewProc("GetCurrentDirectoryA")
-	procSetCurrentDirectoryAWin9x   = win9xKernel32.NewProc("SetCurrentDirectoryA")
-	procCreateDirectoryAWin9x       = win9xKernel32.NewProc("CreateDirectoryA")
-	procRemoveDirectoryAWin9x       = win9xKernel32.NewProc("RemoveDirectoryA")
-	procDeleteFileAWin9x            = win9xKernel32.NewProc("DeleteFileA")
-	procMoveFileAWin9x              = win9xKernel32.NewProc("MoveFileA")
-	procGetFileAttributesAWin9x     = win9xKernel32.NewProc("GetFileAttributesA")
-	procGetFileAttributesExAWin9x   = win9xKernel32.NewProc("GetFileAttributesExA")
-	procGetTempPathAWin9x           = win9xKernel32.NewProc("GetTempPathA")
+	procCreateFileAWin9x             = win9xKernel32.NewProc("CreateFileA")
+	procGetCurrentDirectoryAWin9x    = win9xKernel32.NewProc("GetCurrentDirectoryA")
+	procSetCurrentDirectoryAWin9x    = win9xKernel32.NewProc("SetCurrentDirectoryA")
+	procCreateDirectoryAWin9x        = win9xKernel32.NewProc("CreateDirectoryA")
+	procRemoveDirectoryAWin9x        = win9xKernel32.NewProc("RemoveDirectoryA")
+	procDeleteFileAWin9x             = win9xKernel32.NewProc("DeleteFileA")
+	procMoveFileAWin9x               = win9xKernel32.NewProc("MoveFileA")
+	procGetFileAttributesAWin9x      = win9xKernel32.NewProc("GetFileAttributesA")
+	procGetFileAttributesExAWin9x    = win9xKernel32.NewProc("GetFileAttributesExA")
+	procGetTempPathAWin9x            = win9xKernel32.NewProc("GetTempPathA")
 	procGetEnvironmentVariableAWin9x = win9xKernel32.NewProc("GetEnvironmentVariableA")
 	procGetEnvironmentStringsAWin9x  = win9xKernel32.NewProc("GetEnvironmentStringsA")
+	procSetFilePointerWin9x          = win9xKernel32.NewProc("SetFilePointer") // fork#24
+	procSetEndOfFileWin9x            = win9xKernel32.NewProc("SetEndOfFile")   // fork#26
 )
+
+// win9xSetFilePointerEx: SetFilePointerEx is NT-only -- measured MISS on our
+// Win98 SE guest, while SetFilePointer measured HIT (T26 matrix, docs/11).
+// procSetFilePointerEx is resolved with LazyProc.Addr() in syscall_windows.go,
+// which panics on a missing export, so os.File.Seek killed the process: seen
+// 2026-12-06 inside tsnet.Start() (filch/logpolicy seeking a log file) as
+// "panic: Failed to find SetFilePointerEx procedure in kernel32.dll: winapi
+// error #127".
+//
+// Emulating the Ex contract with the legacy call:
+//
+//	DWORD SetFilePointer(HANDLE, LONG low, PLONG high, DWORD moveMethod)
+//
+// returns the low 32 bits of the new position, stores the high 32 bits through
+// lpDistanceToMoveHigh, and returns 0xFFFFFFFF on failure (GetLastError then
+// disambiguates -- a legitimate position can also have all-ones low bits, which
+// is why e1 must be non-zero before we call it an error).
+func win9xSetFilePointerEx(handle Handle, distToMove int64, newFilePointer *int64, whence uint32) error {
+	low := int32(uint32(uint64(distToMove) & 0xFFFFFFFF))
+	// lpDistanceToMoveHigh is ONE in/out parameter: high bits of the seek
+	// distance going in, high bits of the resulting position coming out. Using
+	// separate in and out variables (as a first draft here did) would silently
+	// seek to the wrong place for any offset >= 4 GiB.
+	high := int32(uint64(distToMove) >> 32)
+	// SyscallN rather than proc.Call on purpose: Proc.Call's error is *always*
+	// non-nil (it boxes GetLastError -- its own doc says "Callers must inspect
+	// the primary return value ... before consulting the error"), so an
+	// `err != nil` test would report failure on every successful seek. SyscallN
+	// returns a comparable Errno, which the 0xFFFFFFFF/GetLastError
+	// disambiguation below needs.
+	r, _, e1 := SyscallN(procSetFilePointerWin9x.Addr(),
+		uintptr(handle), uintptr(low),
+		uintptr(unsafe.Pointer(&high)), uintptr(whence))
+	if uint32(r) == 0xFFFFFFFF && e1 != 0 {
+		return errnoErr(e1)
+	}
+	if newFilePointer != nil {
+		// File positions are never negative, so reading the high dword back as
+		// unsigned is correct (sign-extension would only matter above 2^63).
+		*newFilePointer = int64(*(*uint32)(unsafe.Pointer(&high)))<<32 | int64(uint32(r))
+	}
+	return nil
+}
+
+// win9xSetEndOfFile: SetEndOfFile is the classic Win9x truncate primitive and
+// measured HIT on our guest, while SetFileInformationByHandle -- what the NT
+// Ftruncate path uses -- measured MISS. Observed in-guest 2026-12-06 as
+// "panic: Failed to find SetFileInformationByHandle procedure in kernel32.dll"
+// from os.File.Truncate during logtail/filch log rotation (fork#26).
+func win9xSetEndOfFile(fd Handle) error {
+	r, _, e1 := SyscallN(procSetEndOfFileWin9x.Addr(), uintptr(fd))
+	if r == 0 {
+		return errnoErr(e1)
+	}
+	return nil
+}
+
+// win9xFtruncate emulates truncate on Win9x.
+//
+// SetEndOfFile takes no size: it sets the file size to the CURRENT file
+// pointer. So the position must be moved to `length`, truncated, and then
+// RESTORED. Without the restore the handle is left sitting at the old size, and
+// the caller that surfaced this (logtail/filch.rotateLocked) writes straight
+// after truncating -- it would land in the wrong place.
+func win9xFtruncate(fd Handle, length int64) error {
+	if length < 0 {
+		return EINVAL // package syscall has no Win32 ERROR_* names; EINVAL is the analogue
+	}
+	var cur, newPos int64
+	if err := win9xSetFilePointerEx(fd, 0, &cur, FILE_CURRENT); err != nil {
+		return err
+	}
+	if err := win9xSetFilePointerEx(fd, length, &newPos, FILE_BEGIN); err != nil {
+		return err
+	}
+	if newPos != length {
+		win9xSetFilePointerEx(fd, cur, nil, FILE_BEGIN) // best-effort restore
+		return ENOSPC
+	}
+	err := win9xSetEndOfFile(fd)
+	if rerr := win9xSetFilePointerEx(fd, cur, nil, FILE_BEGIN); rerr != nil && err == nil {
+		return rerr
+	}
+	return err
+}
 
 func win9xCreateFile(name *uint16, access, mode uint32, sa *SecurityAttributes, createmode, attrs uint32, templatefile int32) (handle Handle, err error) {
 	aName, cerr := win9xUTF16ToANSI(name)
