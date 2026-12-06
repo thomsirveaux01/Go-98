@@ -374,6 +374,9 @@ func GetFinalPathNameByHandle(file syscall.Handle, filePath *uint16, filePathSiz
 }
 
 func GetModuleFileName(module syscall.Handle, fn *uint16, len uint32) (n uint32, err error) {
+	if syscall.IsWin9x() { // win98-fork
+		return win9xGetModuleFileName(module, fn, len)
+	}
 	r0, _, e1 := syscall.SyscallN(procGetModuleFileNameW.Addr(), uintptr(module), uintptr(unsafe.Pointer(fn)), uintptr(len))
 	n = uint32(r0)
 	if n == 0 {
@@ -459,6 +462,9 @@ func Module32Next(snapshot syscall.Handle, moduleEntry *ModuleEntry32) (err erro
 }
 
 func MoveFileEx(from *uint16, to *uint16, flags uint32) (err error) {
+	if syscall.IsWin9x() { // win98-fork
+		return win9xMoveFileEx(from, to, flags)
+	}
 	r1, _, e1 := syscall.SyscallN(procMoveFileExW.Addr(), uintptr(unsafe.Pointer(from)), uintptr(unsafe.Pointer(to)), uintptr(flags))
 	if r1 == 0 {
 		err = errnoErr(e1)

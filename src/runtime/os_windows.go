@@ -31,6 +31,12 @@ const (
 //go:cgo_import_dynamic runtime._GetConsoleMode GetConsoleMode%2 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetCurrentThreadId GetCurrentThreadId%0 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetEnvironmentStringsW GetEnvironmentStringsW%0 "kernel32.dll"
+// win98-fork: ANSI environment block + version probe (GetEnvironmentStringsW
+// returns an empty block on Win9x; measured 2026-12-05 on guest).
+//go:cgo_import_dynamic runtime._SetFilePointer SetFilePointer%4 "kernel32.dll"
+//go:cgo_import_dynamic runtime._GetEnvironmentStringsA GetEnvironmentStringsA%0 "kernel32.dll"
+//go:cgo_import_dynamic runtime._FreeEnvironmentStringsA FreeEnvironmentStringsA%1 "kernel32.dll"
+//go:cgo_import_dynamic runtime._GetVersionExA GetVersionExA%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetErrorMode GetErrorMode%0 "kernel32.dll"
 // win98se-fork D-3: fs:0x34 garbage on Win98; use the real API
 //go:cgo_import_dynamic runtime._GetLastError GetLastError%0 "kernel32.dll"
@@ -98,6 +104,10 @@ var (
 	_GetConsoleMode,
 	_GetCurrentThreadId,
 	_GetEnvironmentStringsW,
+	_SetFilePointer,
+	_GetEnvironmentStringsA,
+	_FreeEnvironmentStringsA,
+	_GetVersionExA,
 	_GetErrorMode,
 	_GetLastError,
 	_GetProcAddress,
@@ -302,11 +312,22 @@ func mirrorWriteToFile(fd uintptr, p unsafe.Pointer, n int32) {
 			fileAttributeNormal = 0x80
 		)
 		name := [...]byte{'C', ':', '\\', 'T', 'H', 'R', 'O', 'W', '.', 'T', 'X', 'T', 0}
-		h = stdcall(_CreateFileA, uintptr(unsafe.Pointer(&name[0])), fileAppendData, shareReadWrite, 0, openAlways, fileAttributeNormal, 0)
+		// win98-fork CreateFileA rules measured on 98 SE/86Box 2026-12-05:
+		//   - OPEN_ALWAYS never CREATES (and FILE_APPEND_DATA opens always
+		//     fail); OPEN_ALWAYS + GENERIC_WRITE opens existing files fine.
+		//   - CREATE_ALWAYS + GENERIC_WRITE always works (truncates).
+		// So: try OPEN_ALWAYS(GENERIC_WRITE); if missing, CREATE_ALWAYS;
+		// then seek to EOF manually for append semantics.
+		h = stdcall(_CreateFileA, uintptr(unsafe.Pointer(&name[0])), 0x40000000 /*GENERIC_WRITE*/, shareReadWrite, 0, openAlways, fileAttributeNormal, 0)
+		if h == ^uintptr(0) { // INVALID_HANDLE_VALUE
+			h = stdcall(_CreateFileA, uintptr(unsafe.Pointer(&name[0])), 0x40000000 /*GENERIC_WRITE*/, shareReadWrite, 0, 2 /*CREATE_ALWAYS*/, fileAttributeNormal, 0)
+		}
 		if h == ^uintptr(0) { // INVALID_HANDLE_VALUE
 			throwMirrorHandle = h
 			return
 		}
+		const FILE_END = 2
+		stdcall(_SetFilePointer, h, 0, 0, FILE_END)
 		throwMirrorHandle = h
 	} else if h == ^uintptr(0) {
 		return
@@ -572,35 +593,80 @@ func readRandom(r []byte) int {
 	return n
 }
 
+// win98-fork: true on Windows 95/98/ME. GetVersionExA with the plain
+// OSVERSIONINFOA struct (the EX variant fails on 9x, measured 2026-12-05);
+// dwPlatformId == 1 (VER_PLATFORM_WIN32_WINDOWS).
+func runtimeIsWin9x() bool {
+	type osversioninfoa struct {
+		size, major, minor, build, platform uint32
+		csd                                 [128]byte
+	}
+	var vi osversioninfoa
+	vi.size = uint32(unsafe.Sizeof(vi))
+	r := stdcall(_GetVersionExA, uintptr(unsafe.Pointer(&vi)))
+	return r != 0 && vi.platform == 1
+}
+
 func goenvs() {
 	// strings is a pointer to environment variable pairs in the form:
-	//     "envA=valA\x00envB=valB\x00\x00" (in UTF-16)
+	//     "envA=valA\x00envB=valB\x00\x00" (in UTF-16; ANSI on Win9x)
 	// Two consecutive zero bytes end the list.
-	strings := unsafe.Pointer(stdcall(_GetEnvironmentStringsW))
-	p := (*[1 << 24]uint16)(strings)[:]
-
-	n := 0
-	for from, i := 0, 0; true; i++ {
-		if p[i] == 0 {
-			// empty string marks the end
-			if i == from {
-				break
+	wideStrings := unsafe.Pointer(stdcall(_GetEnvironmentStringsW))
+	wideN := 0
+	{
+		pw := (*[1 << 24]uint16)(wideStrings)[:]
+		for from, i := 0, 0; true; i++ {
+			if pw[i] == 0 {
+				if i == from {
+					break
+				}
+				from = i + 1
+				wideN++
 			}
-			from = i + 1
-			n++
 		}
 	}
-	envs = make([]string, n)
-
-	for i := range envs {
-		envs[i] = gostringw(&p[0])
-		for p[0] != 0 {
-			p = p[1:]
+	// Measured 2026-12-05: on 98 SE the W block returns only 3 hidden
+	// "=C:"-style drive entries; real variables are absent. Never trust it
+	// on 9x — always read the ANSI block there.
+	if runtimeIsWin9x() {
+		// win98-fork: ANSI environment block (GetEnvironmentStringsW
+		// returns an empty block on 9x, measured on guest 2026-12-05).
+		// Bytes are CP_ACP; ASCII passes through unchanged.
+		stringsA := unsafe.Pointer(stdcall(_GetEnvironmentStringsA))
+		pa := (*[1 << 24]byte)(stringsA)[:]
+		n := 0
+		for from, i := 0, 0; true; i++ {
+			if pa[i] == 0 {
+				if i == from {
+					break
+				}
+				from = i + 1
+				n++
+			}
 		}
-		p = p[1:] // skip nil byte
+		envs = make([]string, n)
+		for i := range envs {
+			l := 0
+			for pa[l] != 0 {
+				l++
+			}
+			envs[i] = gostringn(&pa[0], l)
+			pa = pa[l+1:]
+		}
+		stdcall(_FreeEnvironmentStringsA, uintptr(stringsA))
+		stdcall(_FreeEnvironmentStringsW, uintptr(wideStrings)) // release the partial W block too
+	} else {
+		p := (*[1 << 24]uint16)(wideStrings)[:]
+		envs = make([]string, wideN)
+		for i := range envs {
+			envs[i] = gostringw(&p[0])
+			for p[0] != 0 {
+				p = p[1:]
+			}
+			p = p[1:] // skip nil byte
+		}
+		stdcall(_FreeEnvironmentStringsW, uintptr(wideStrings))
 	}
-
-	stdcall(_FreeEnvironmentStringsW, uintptr(strings))
 
 	// We call these all the way here, late in init, so that malloc works
 	// for the callback functions these generate.

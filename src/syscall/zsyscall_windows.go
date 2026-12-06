@@ -494,6 +494,9 @@ func CloseHandle(handle Handle) (err error) {
 }
 
 func CreateDirectory(path *uint16, sa *SecurityAttributes) (err error) {
+	if isWin9x() {
+		return win9xCreateDirectory(path, sa)
+	}
 	r1, _, e1 := SyscallN(procCreateDirectoryW.Addr(), uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(sa)))
 	if r1 == 0 {
 		err = errnoErr(e1)
@@ -511,6 +514,9 @@ func CreateFileMapping(fhandle Handle, sa *SecurityAttributes, prot uint32, maxS
 }
 
 func createFile(name *uint16, access uint32, mode uint32, sa *SecurityAttributes, createmode uint32, attrs uint32, templatefile int32) (handle Handle, err error) {
+	if isWin9x() {
+		return win9xCreateFile(name, access, mode, sa, createmode, attrs, templatefile)
+	}
 	r0, _, e1 := SyscallN(procCreateFileW.Addr(), uintptr(unsafe.Pointer(name)), uintptr(access), uintptr(mode), uintptr(unsafe.Pointer(sa)), uintptr(createmode), uintptr(attrs), uintptr(templatefile))
 	handle = Handle(r0)
 	if handle == InvalidHandle || e1 == ERROR_ALREADY_EXISTS {
@@ -574,6 +580,9 @@ func CreateToolhelp32Snapshot(flags uint32, processId uint32) (handle Handle, er
 }
 
 func DeleteFile(path *uint16) (err error) {
+	if isWin9x() {
+		return win9xDeleteFile(path)
+	}
 	r1, _, e1 := SyscallN(procDeleteFileW.Addr(), uintptr(unsafe.Pointer(path)))
 	if r1 == 0 {
 		err = errnoErr(e1)
@@ -704,6 +713,9 @@ func GetConsoleMode(console Handle, mode *uint32) (err error) {
 }
 
 func GetCurrentDirectory(buflen uint32, buf *uint16) (n uint32, err error) {
+	if isWin9x() {
+		return win9xGetCurrentDirectory(buflen, buf)
+	}
 	r0, _, e1 := SyscallN(procGetCurrentDirectoryW.Addr(), uintptr(buflen), uintptr(unsafe.Pointer(buf)))
 	n = uint32(r0)
 	if n == 0 {
@@ -728,6 +740,9 @@ func getCurrentProcessId() (pid uint32) {
 }
 
 func GetEnvironmentStrings() (envs *uint16, err error) {
+	if isWin9x() {
+		return win9xGetEnvironmentStrings()
+	}
 	r0, _, e1 := SyscallN(procGetEnvironmentStringsW.Addr())
 	envs = (*uint16)(unsafe.Pointer(r0))
 	if envs == nil {
@@ -737,6 +752,9 @@ func GetEnvironmentStrings() (envs *uint16, err error) {
 }
 
 func GetEnvironmentVariable(name *uint16, buffer *uint16, size uint32) (n uint32, err error) {
+	if isWin9x() {
+		return win9xGetEnvironmentVariable(name, buffer, size)
+	}
 	r0, _, e1 := SyscallN(procGetEnvironmentVariableW.Addr(), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(buffer)), uintptr(size))
 	n = uint32(r0)
 	if n == 0 {
@@ -754,6 +772,9 @@ func GetExitCodeProcess(handle Handle, exitcode *uint32) (err error) {
 }
 
 func GetFileAttributesEx(name *uint16, level uint32, info *byte) (err error) {
+	if isWin9x() {
+		return win9xGetFileAttributesEx(name, info)
+	}
 	r1, _, e1 := SyscallN(procGetFileAttributesExW.Addr(), uintptr(unsafe.Pointer(name)), uintptr(level), uintptr(unsafe.Pointer(info)))
 	if r1 == 0 {
 		err = errnoErr(e1)
@@ -762,6 +783,9 @@ func GetFileAttributesEx(name *uint16, level uint32, info *byte) (err error) {
 }
 
 func GetFileAttributes(name *uint16) (attrs uint32, err error) {
+	if isWin9x() {
+		return win9xGetFileAttributes(name)
+	}
 	r0, _, e1 := SyscallN(procGetFileAttributesW.Addr(), uintptr(unsafe.Pointer(name)))
 	attrs = uint32(r0)
 	if attrs == INVALID_FILE_ATTRIBUTES {
@@ -885,6 +909,9 @@ func GetSystemTimeAsFileTime(time *Filetime) {
 }
 
 func GetTempPath(buflen uint32, buf *uint16) (n uint32, err error) {
+	if isWin9x() {
+		return win9xGetTempPath(buflen, buf)
+	}
 	r0, _, e1 := SyscallN(procGetTempPathW.Addr(), uintptr(buflen), uintptr(unsafe.Pointer(buf)))
 	n = uint32(r0)
 	if n == 0 {
@@ -965,6 +992,9 @@ func MapViewOfFile(handle Handle, access uint32, offsetHigh uint32, offsetLow ui
 }
 
 func MoveFile(from *uint16, to *uint16) (err error) {
+	if isWin9x() {
+		return win9xMoveFile(from, to)
+	}
 	r1, _, e1 := SyscallN(procMoveFileW.Addr(), uintptr(unsafe.Pointer(from)), uintptr(unsafe.Pointer(to)))
 	if r1 == 0 {
 		err = errnoErr(e1)
@@ -1042,6 +1072,9 @@ func readFile(handle Handle, buf []byte, done *uint32, overlapped *Overlapped) (
 }
 
 func RemoveDirectory(path *uint16) (err error) {
+	if isWin9x() {
+		return win9xRemoveDirectory(path)
+	}
 	r1, _, e1 := SyscallN(procRemoveDirectoryW.Addr(), uintptr(unsafe.Pointer(path)))
 	if r1 == 0 {
 		err = errnoErr(e1)
@@ -1050,6 +1083,9 @@ func RemoveDirectory(path *uint16) (err error) {
 }
 
 func SetCurrentDirectory(path *uint16) (err error) {
+	if isWin9x() {
+		return win9xSetCurrentDirectory(path)
+	}
 	r1, _, e1 := SyscallN(procSetCurrentDirectoryW.Addr(), uintptr(unsafe.Pointer(path)))
 	if r1 == 0 {
 		err = errnoErr(e1)
