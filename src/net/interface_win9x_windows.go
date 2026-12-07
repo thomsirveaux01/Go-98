@@ -72,6 +72,7 @@ import (
 
 // Documented IP_ADAPTER_INFO offsets, confirmed against the measured buffer.
 const (
+	win9xOffNext       = 0   // PIP_ADAPTER_INFO Next -- the linked-list pointer
 	win9xOffAdapterName = 8   // CHAR[260] ANSI -- empty on Win98
 	win9xOffDescription = 268 // CHAR[132] ANSI -- "AMD PCNET Family Ethernet Adapter"
 	win9xOffAddressLen  = 400 // UINT
@@ -184,10 +185,16 @@ func parseIPv4(s string) ([4]byte, bool) {
 // Win9x adapter indices are small (one per NIC), so the low 16 bits are the
 // index in practice.
 func win9xIndex(b []byte) uint32 {
-	if len(b) < win9xOffIndex+2 {
+	return win9xIndexAt(b, 0)
+}
+
+// win9xIndexAt reads the interface index of the record at off.
+func win9xIndexAt(b []byte, off int) uint32 {
+	if off < 0 || len(b) < off+win9xOffIndex+2 {
 		return 0
 	}
-	return uint32(b[win9xOffIndex]) | uint32(b[win9xOffIndex+1])<<8
+	o := off + win9xOffIndex
+	return uint32(b[o]) | uint32(b[o+1])<<8
 }
 
 // maskBits counts the 1 bits in a mask (255.255.255.0 -> 24).
@@ -355,29 +362,29 @@ func win9xGetAdaptersInfo() ([]byte, error) {
 	return buf[:capacity], nil
 }
 
-// win9xAdapter0 decodes the first IP_ADAPTER_INFO record.
-func win9xAdapter0(buf []byte) (win9xAdapter, bool) {
-	if len(buf) <= win9xOffIndex+4 {
+// win9xAdapterAt decodes the IP_ADAPTER_INFO record at off.
+func win9xAdapterAt(buf []byte, off int) (win9xAdapter, bool) {
+	if off < 0 || len(buf) <= off+win9xOffIndex+4 {
 		return win9xAdapter{}, false
 	}
 	ad := win9xAdapter{
-		index: win9xIndex(buf),
-		typ:   u32(buf, win9xOffType),
+		index: win9xIndexAt(buf, off),
+		typ:   u32(buf, off+win9xOffType),
 	}
-	if n := int(u32(buf, win9xOffAddressLen)); n > 0 {
+	if n := int(u32(buf, off+win9xOffAddressLen)); n > 0 {
 		if n > win9xMaxMac {
 			n = win9xMaxMac
 		}
-		if win9xOffAddress+n <= len(buf) {
-			ad.mac = append([]byte(nil), buf[win9xOffAddress:win9xOffAddress+n]...)
+		if off+win9xOffAddress+n <= len(buf) {
+			ad.mac = append([]byte(nil), buf[off+win9xOffAddress:off+win9xOffAddress+n]...)
 		}
 	}
-	ad.name = cstr(buf, win9xOffAdapterName, 260)
+	ad.name = cstr(buf[off:], win9xOffAdapterName, 260)
 	if ad.name == "" {
-		ad.name = cstr(buf, win9xOffDescription, 132)
+		ad.name = cstr(buf[off:], win9xOffDescription, 132)
 	}
-	// First (and on Win98, only) address entry of the IP address list.
-	addrStr := cstr(buf, win9xOffIpAddrList+win9xAddrStrInEnt, 16)
+	// First address entry of this adapter's IP address list.
+	addrStr := cstr(buf[off:], win9xOffIpAddrList+win9xAddrStrInEnt, 16)
 	if addrStr == "" {
 		return ad, true
 	}
@@ -386,7 +393,7 @@ func win9xAdapter0(buf []byte) (win9xAdapter, bool) {
 		return ad, true // unusable string: report no addresses, not garbage
 	}
 	p := win9xAddrPair{addr: ip}
-	if m, ok := parseIPv4(cstr(buf, win9xOffIpAddrList+win9xMaskStrInEnt, 16)); ok {
+	if m, ok := parseIPv4(cstr(buf[off:], win9xOffIpAddrList+win9xMaskStrInEnt, 16)); ok {
 		p.mask = m
 	} else {
 		// No usable mask: assume the common /24 rather than reporting a /0.
@@ -396,19 +403,84 @@ func win9xAdapter0(buf []byte) (win9xAdapter, bool) {
 	return ad, true
 }
 
+// win9xAdapters decodes EVERY IP_ADAPTER_INFO record in the buffer.
+//
+// BUG THIS FIXES (2026-12-07): the previous code decoded only the first
+// record and returned just that, on the stated assumption that Win98 has
+// "only" one adapter. That is false the moment a second adapter is installed.
+// With a SoftEther VPN adapter present it returned the VPN adapter alone --
+// which carries an APIPA address and no route -- and SILENTLY DROPPED the
+// real NIC. net.Interfaces() therefore reported one adapter when there were
+// two, and tailscale's network monitor saw a link with no route, paused the
+// control client, and never dialled. Transport was fine the whole time; the
+// process was never asked for anything.
+//
+// GetAdaptersInfo returns the whole list in one buffer, chained through the
+// Next pointer at offset 0. Follow it.
+func win9xAdapters(buf []byte) []win9xAdapter {
+	if len(buf) <= win9xOffNext+4 {
+		return nil
+	}
+	var out []win9xAdapter
+	base := uintptr(unsafe.Pointer(&buf[0]))
+	off := 0
+	// Sanity bound: a corrupt chain must not spin forever.
+	for i := 0; i < 32; i++ {
+		ad, ok := win9xAdapterAt(buf, off)
+		if ok {
+			out = append(out, ad)
+		}
+		if off+4 > len(buf) {
+			break
+		}
+		nextPtr := uint32(buf[off]) | uint32(buf[off+1])<<8 |
+			uint32(buf[off+2])<<16 | uint32(buf[off+3])<<24
+		if nextPtr == 0 {
+			break
+		}
+		// Next is an absolute address inside buf; turn it into an offset.
+		// int32 arithmetic keeps the subtraction correct across the wrap.
+		nextOff := int(int32(nextPtr) - int32(base))
+		if nextOff <= off || nextOff+win9xOffIndex+4 > len(buf) {
+			break // not forward progress, or out of bounds
+		}
+		off = nextOff
+	}
+	return out
+}
+
+// win9xAdapterFor returns the record whose interface index is idx.
+func win9xAdapterFor(buf []byte, idx uint32) (win9xAdapter, bool) {
+	for _, ad := range win9xAdapters(buf) {
+		if ad.index == idx {
+			return ad, true
+		}
+	}
+	return win9xAdapter{}, false
+}
+
 // win9xInterfaceTable is the 9x replacement for interfaceTable.
 func win9xInterfaceTable(ifindex int) ([]Interface, error) {
 	buf, err := win9xGetAdaptersInfo()
 	if err != nil || len(buf) == 0 {
 		return nil, err
 	}
-	ad, ok := win9xAdapter0(buf)
-	if err != nil || !ok || ad.index == 0 {
-		return nil, err
+	// Return EVERY matching adapter, not just the first. See win9xAdapters.
+	var out []Interface
+	for _, ad := range win9xAdapters(buf) {
+		if ad.index == 0 {
+			continue
+		}
+		if ifindex != 0 && int(ad.index) != ifindex {
+			continue
+		}
+		out = append(out, win9xInterfaceFor(ad))
 	}
-	if ifindex != 0 && int(ad.index) != ifindex {
-		return nil, nil
-	}
+	return out, nil
+}
+
+// win9xInterfaceFor builds the Interface for one decoded adapter record.
+func win9xInterfaceFor(ad win9xAdapter) Interface {
 	ifi := Interface{Index: int(ad.index), Name: ad.name}
 	// Link-layer capabilities come from the adapter type; MTU and operational
 	// status come from the MIB row for this index (measured on Win98 SE --
@@ -439,7 +511,7 @@ func win9xInterfaceTable(ifindex int) ([]Interface, error) {
 		ifi.HardwareAddr = make(HardwareAddr, len(ad.mac))
 		copy(ifi.HardwareAddr, ad.mac)
 	}
-	return []Interface{ifi}, nil
+	return ifi
 }
 
 // win9xInterfaceAddrTable is the 9x replacement for interfaceAddrTable:
@@ -449,7 +521,9 @@ func win9xInterfaceAddrTable(ifi *Interface) ([]Addr, error) {
 	if err != nil || len(buf) == 0 {
 		return nil, err
 	}
-	ad, ok := win9xAdapter0(buf)
+	// Match by interface index. Taking "the first adapter" here returned the
+	// VPN adapter's addresses for every interface.
+	ad, ok := win9xAdapterFor(buf, uint32(ifi.Index))
 	if err != nil || !ok {
 		return nil, err
 	}
