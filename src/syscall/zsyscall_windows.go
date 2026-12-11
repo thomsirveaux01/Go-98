@@ -502,6 +502,9 @@ func CancelIo(s Handle) (err error) {
 }
 
 func CancelIoEx(s Handle, o *Overlapped) (err error) {
+	if isWin9x() { // win98-fork #32: CancelIoEx is Vista+ and procCancelIoEx.Addr() PANICS with #127 on 9x. Falls back to CancelIo -- see win9xCancelIoEx.
+		return win9xCancelIoEx(s)
+	}
 	r1, _, e1 := SyscallN(procCancelIoEx.Addr(), uintptr(s), uintptr(unsafe.Pointer(o)))
 	if r1 == 0 {
 		err = errnoErr(e1)

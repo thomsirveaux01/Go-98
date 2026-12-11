@@ -29,6 +29,7 @@ var (
 	procSetEndOfFileWin9x            = win9xKernel32.NewProc("SetEndOfFile")   // fork#26
 	procFindFirstFileAWin9x          = win9xKernel32.NewProc("FindFirstFileA") // fork#31
 	procFindNextFileAWin9x           = win9xKernel32.NewProc("FindNextFileA")  // fork#31
+	procCancelIoWin9x                = win9xKernel32.NewProc("CancelIo")       // fork#32
 )
 
 // win9xSetFilePointerEx: SetFilePointerEx is NT-only -- measured MISS on our
@@ -384,7 +385,20 @@ func win9xGetEnvironmentVariable(name *uint16, buffer *uint16, size uint32) (n u
 	}
 	n = win9xANSIToUTF16(&ansiBuf[0], buffer, size)
 	if n == 0 {
-		return 0, Errno(234) // ERROR_MORE_DATA: it fits in ANSI but not in wide
+		// Fits in ANSI but not in the caller's wide buffer. Report the size it
+		// NEEDS, in wide characters INCLUDING the terminating NUL -- that is the
+		// GetEnvironmentVariableW contract ("the required buffer size, including
+		// the terminating null character"), and one ANSI byte is exactly one
+		// UTF-16 unit in CP_ACP. Returning 0 here was fork#32's second defect:
+		// syscall.Getenv's grow loop is
+		//     if n <= uint32(len(b)) { return UTF16ToString(b[:n]), true }
+		// so a 0 with ERROR_MORE_DATA satisfied the condition and os.Getenv came
+		// back "" and found=true instead of growing the buffer. Measured on
+		// ts98-dev 2026-12-11: a 300-character value read back len=0 while a
+		// short value round-tripped fine, because the short path never leaves
+		// this branch. r is the ANSI character count EXCLUDING the NUL, so the
+		// wide requirement is r+1.
+		return uint32(r) + 1, Errno(234) // ERROR_MORE_DATA
 	}
 	return n, nil
 }
@@ -436,6 +450,47 @@ func win9xSetEnvironmentVariable(name *uint16, value *uint16) error {
 		return e1
 	}
 	return nil
+}
+
+// ---- fork#32: CancelIoEx ---------------------------------------------------
+//
+// CancelIoEx is Vista+ and is NOT in Win98's kernel32. The generated wrapper
+// resolves it with LazyProc.Addr(), which does not return an error, it PANICS:
+//
+//	panic: Failed to find CancelIoEx procedure in kernel32.dll: winapi error #127
+//
+// measured on `ts98-dev` 2026-12-11 in C:\THROW.TXT, from
+// internal/poll.(*FD).Close -> syscall.CancelIoEx -> (*LazyProc).mustFind.
+// The same shape as the SetFilePointerEx panic fixed by fork#24.
+//
+// What that means in practice: `internal/poll.(*FD).Close` calls CancelIoEx for
+// every kindPipe handle, and os.Pipe is how os/exec builds stdout/stderr, so
+// ANY os/exec call that captures a child's output died on the way out -- the
+// panic fires in (*Cmd).Start's deferred cleanup, after the child already ran.
+//
+// Win9x has no per-operation cancellation, but it does have the 95-era
+// CancelIo, which cancels the CALLING THREAD's pending operations on a handle.
+// That is the closest real thing to what both callers want, so call it and
+// translate its failure to ERROR_NOT_FOUND:
+//
+//   - internal/poll/fd_windows.go:241 panics on any error from CancelIoEx
+//     EXCEPT ERROR_NOT_FOUND, which it treats as "the request completed before
+//     we could cancel it". Returning the true CancelIo failure code would
+//     trade one panic for another.
+//   - internal/poll.(*FD).Close ignores the return value entirely.
+//
+// Find() rather than Addr(): Find returns the error instead of panicking, so a
+// build of 9x without CancelIo degrades to "nothing was cancelled" instead of
+// taking the process down.
+func win9xCancelIoEx(s Handle) error {
+	if err := procCancelIoWin9x.Find(); err != nil {
+		return ERROR_NOT_FOUND
+	}
+	r, _, _ := SyscallN(procCancelIoWin9x.Addr(), uintptr(s))
+	if r != 0 {
+		return nil
+	}
+	return ERROR_NOT_FOUND
 }
 
 // ---- fork#31: FindFirstFileW / FindNextFileW -------------------------------
