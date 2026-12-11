@@ -382,15 +382,32 @@ func Open(name string, flag int, perm uint32) (fd Handle, err error) {
 	if flag&O_CREAT != 0 {
 		access |= GENERIC_WRITE
 	}
+	// fork#28 — Win9x: O_APPEND cannot be expressed as an access right, so it
+	// becomes a seek. See the block comment at the bottom of this function.
+	appendSeek := false
 	if flag&O_APPEND != 0 {
-		// Remove GENERIC_WRITE unless O_TRUNC is set, in which case we need it to truncate the file.
-		// We can't just remove FILE_WRITE_DATA because GENERIC_WRITE without FILE_WRITE_DATA
-		// starts appending at the beginning of the file rather than at the end.
+		// Upstream removes GENERIC_WRITE here and asks the kernel for
+		// FILE_APPEND_DATA instead. Windows 95/98/ME reject that request: their
+		// CreateFileA returns ERROR_INVALID_PARAMETER (#87) for a mask containing
+		// FILE_APPEND_DATA, and also for FILE_WRITE_EA, SYNCHRONIZE and
+		// STANDARD_RIGHTS_WRITE on their own. Measured on a Win98 SE guest
+		// 2026-12-10 across 15 access masks x 3 create dispositions: every mask
+		// carrying FILE_APPEND_DATA failed to open, at every disposition, and
+		// adding GENERIC_WRITE back did not rescue it.
+		//
+		// The consequence upstream is severe and silent: the open simply fails,
+		// so any Go program on 9x that opens a file with O_APPEND creates nothing
+		// at all. That is what made every log file in the ts98 project vanish
+		// while O_TRUNC files in the same directory were written normally.
+		//
+		// So keep GENERIC_WRITE (which 9x does accept, and which is what actually
+		// puts bytes on disk) and move the file pointer to the end after the open
+		// instead. O_APPEND together with O_TRUNC needs no seek: truncating to
+		// zero leaves the end at zero.
 		if flag&O_TRUNC == 0 {
-			access &^= GENERIC_WRITE
+			access |= GENERIC_WRITE
+			appendSeek = true
 		}
-		// Set all access rights granted by GENERIC_WRITE except for FILE_WRITE_DATA.
-		access |= FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | _FILE_WRITE_EA | STANDARD_RIGHTS_WRITE | SYNCHRONIZE
 	}
 	sharemode := uint32(FILE_SHARE_READ | FILE_SHARE_WRITE)
 	var sa *SecurityAttributes
@@ -464,9 +481,36 @@ func Open(name string, flag int, perm uint32) (fd Handle, err error) {
 			return InvalidHandle, ENOTDIR
 		}
 	}
-	// Ignore O_TRUNC if the file has just been created.
-	if flag&O_TRUNC == O_TRUNC &&
-		(createmode == OPEN_EXISTING || (createmode == OPEN_ALWAYS && err == ERROR_ALREADY_EXISTS)) {
+	// fork#29 — truncate whenever O_TRUNC is set, without asking whether the
+	// file already existed.
+	//
+	// Upstream only truncates when CreateFile reported ERROR_ALREADY_EXISTS, and
+	// on Windows 9x that report never arrives. Measured on a Win98 SE guest
+	// 2026-12-10: seeding a file with "SEEDSEED" and then opening it
+	// O_WRONLY|O_CREATE|O_TRUNC and writing "X" leaves "XEEDSEED" on disk -- 8
+	// bytes, the old tail intact. Same with O_RDWR, and same with O_APPEND added.
+	// No error is returned; the caller simply does not get the file it asked for.
+	//
+	// The likely mechanism is the one this fork keeps running into: 9x does not
+	// expose the last-error state the way the syscall wrapper expects, so a
+	// SUCCESSFUL CreateFile leaves err==0 instead of 183. Errors from FAILED
+	// calls are read correctly (ERROR_FILE_NOT_FOUND #3 comes through fine), so
+	// it is specifically the after-success read that is dead -- which makes this
+	// bug invisible everywhere it matters, because it only triggers on the
+	// success path.
+	//
+	// The gate cannot be repaired (there is nothing to read), so drop it.
+	// Truncating a file that was just created is a no-op on an empty file, which
+	// is the only case the gate was protecting. What this fixes is worse than it
+	// looks if left alone: os.WriteFile is O_WRONLY|O_CREATE|O_TRUNC, so without
+	// this every os.WriteFile onto an existing file silently overwrote the head
+	// and kept the old tail.
+	//
+	// Not on the tailscale state-file path: ipn/store uses
+	// atomicfile.WriteFile, which is os.CreateTemp + rename, so the target never
+	// pre-exists. Checked before writing this, because "O_TRUNC is broken" looks
+	// alarming until you find out who actually depends on it.
+	if flag&O_TRUNC == O_TRUNC {
 		err = Ftruncate(h, 0)
 		if err == _ERROR_INVALID_PARAMETER {
 			// ERROR_INVALID_PARAMETER means truncation is not supported on this file handle.
@@ -477,6 +521,30 @@ func Open(name string, flag int, perm uint32) (fd Handle, err error) {
 			}
 		}
 		if err != nil {
+			CloseHandle(h)
+			return InvalidHandle, err
+		}
+	}
+	// fork#28, second half: the seek that replaces the FILE_APPEND_DATA access
+	// right, and why it is only almost O_APPEND.
+	//
+	// Real O_APPEND means "every write goes to the end, even if another writer
+	// grew the file while we held the handle". Upstream gets that from the
+	// kernel. Here we get "the handle starts at the end", and after that the
+	// position advances normally with each write. Sequential writes from this
+	// handle therefore still append, and the overwhelmingly common pattern --
+	// open, write some lines, close, repeat -- is indistinguishable from real
+	// append semantics. What differs is concurrent writers sharing one file:
+	// two handles opened at the old end will overwrite each other instead of
+	// queueing. There is no way to get the stronger guarantee on 9x, because the
+	// access right that provides it does not exist there.
+	//
+	// This fork targets Windows 9x, so the trade is made unconditionally rather
+	// than behind a version check: GetVersionEx is itself unreliable across the
+	// 9x/NT boundary, and a toolchain that only works on one of the two families
+	// by guessing at runtime is worse than one with a documented, uniform rule.
+	if appendSeek {
+		if _, err := Seek(h, 0, 2); err != nil { // 2 == io.SeekEnd == FILE_END
 			CloseHandle(h)
 			return InvalidHandle, err
 		}
