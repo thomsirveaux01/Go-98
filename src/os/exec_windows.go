@@ -39,9 +39,26 @@ func (p *Process) wait() (ps *ProcessState, err error) {
 	if e != nil {
 		return nil, NewSyscallError("GetExitCodeProcess", e)
 	}
+	// win98-fork #33: GetProcessTimes is NT-family only. Microsoft's requirements page
+	// for it starts at Windows XP / Windows Server 2003 (https://learn.microsoft.com
+	// /en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes)
+	// and Win98 exports the name as a #120 ERROR_CALL_NOT_IMPLEMENTED stub --
+	// measured on the guest 2026-12-11: every child produced
+	// "GetProcessTimes: winapi error #120" on this line. Everything the call fills
+	// in is CPU accounting, and os/exec never reads Rusage -- it wants the exit
+	// code, which GetExitCodeProcess above already produced.
+	//
+	// Treating the failure as fatal cost more than a missing number:
+	//   1. wait() returned an error for EVERY child, so Cmd.Run and Cmd.Wait could
+	//      never produce a ProcessState and the exit code was unreachable.
+	//   2. The doRelease below never ran, so the process handle was never released
+	//      and leaked for the life of the process, once per exec.
+	// Only the 9x stub is forgiven, and only for this exact error: any other
+	// failure, on any platform, still returns. u stays zeroed, which is the honest
+	// value for times we cannot have.
 	var u syscall.Rusage
 	e = syscall.GetProcessTimes(syscall.Handle(handle), &u.CreationTime, &u.ExitTime, &u.KernelTime, &u.UserTime)
-	if e != nil {
+	if e != nil && !(syscall.IsWin9x() && e == syscall.Errno(120)) { // 120 = ERROR_CALL_NOT_IMPLEMENTED
 		return nil, NewSyscallError("GetProcessTimes", e)
 	}
 
