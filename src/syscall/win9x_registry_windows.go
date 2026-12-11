@@ -588,25 +588,83 @@ func Win9xRegEnumKeyEx(key Handle, index uint32, name *uint16, nameLen *uint32, 
 }
 
 // Win9xRegExpandEnvironmentStrings is ExpandEnvironmentStringsW's ANSI twin.
-func Win9xRegExpandEnvironmentStrings(src *uint16, dst *uint16, dstLen uint32) uint32 {
+//
+// It reports the errno next to the count. The W contract does not need it, but
+// every Go caller does: the generated wrappers in both registry packages turn
+// "returned 0" into an error, and a wrapper that cannot see the last error has
+// nothing to hand back. The signature was changed rather than wrapped because
+// this function had NO callers -- the seam was written by #31 and left unwired,
+// which is the gap #34 closes.
+//
+// SOURCING, because the first cut of this comment cited the current Microsoft
+// page, and that page's own support table says "Minimum supported client:
+// Windows 2000" -- it documents the NT-family contract and is NOT evidence about
+// Windows 98. What this function actually rests on:
+//
+//   - WHY A TWIN EXISTS AT ALL: the W form is not on the KB Q210341 list of wide
+//     functions implemented on 95/98 (that list is short and closed), so by
+//     Microsoft's own "the -W entry points are stubbed" statement it returns
+//     #120. That is a RULE-BASED premise, and probe/t44 group 8 MEASURES it on
+//     the guest rather than trusting it.
+//   - THE SIZE CONTRACT, period-accurate source: the ReactOS winetest for this
+//     API (modules/rostests/winetests/kernel32/environ.c) enumerates the A form's
+//     behaviour per Windows version, with expectations written against real
+//     installs. It records win98 returning strlen(value)+1 for the
+//     (lpDst=NULL, nSize=0) probe -- required size INCLUDING the terminating NUL
+//     -- and for an explicitly too-small buffer it expects the same required
+//     size, not 0. Two consequences, both of which the first cut got wrong:
+//     a too-small buffer is NOT an error (so registry.ExpandString's grow loop,
+//     "if n <= len(r) return, else r = make([]uint16, n)", must see a SIZE), and
+//     the success count includes the NUL. GetEnvironmentVariable is the API that
+//     counts WITHOUT the NUL; these two are routinely confused.
+//
+// The guest measurement in probe/t44 group 8 (short expand, unset variable, and
+// 300 characters through a 100-character first buffer) is the authority for
+// 98 SE, not any page.
+func Win9xRegExpandEnvironmentStrings(src *uint16, dst *uint16, dstLen uint32) (n uint32, errno Errno) {
 	aSrc, cerr := win9xUTF16ToANSI(src)
 	if cerr != nil {
-		return 0
-	}
-	tmp := make([]byte, 2*int(dstLen)+2)
-	r, _, _ := procExpandEnvStrAWin9x.Call(uintptr(unsafe.Pointer(aSrc)),
-		uintptr(unsafe.Pointer(&tmp[0])), uintptr(len(tmp)))
-	if r == 0 {
-		return 0
+		return 0, errnoReg(cerr)
 	}
 	if dst == nil || dstLen == 0 {
-		return uint32(r) + 1 // required size including the NUL, in characters
+		// Size probe. The count is ANSI characters including the NUL; registry
+		// EXPAND_SZ values hold ASCII paths, where that is also the wide count.
+		r, _, e1 := procExpandEnvStrAWin9x.Call(uintptr(unsafe.Pointer(aSrc)), 0, 0)
+		if r == 0 {
+			return 0, errnoReg(e1)
+		}
+		return uint32(r), 0
 	}
-	nb := uint32(dstLen) * 2
-	if err := ansiToWideNUL(tmp[:r], (*byte)(unsafe.Pointer(dst)), &nb); err != nil {
-		return 0
+	// The A form counts CHARACTERS in nSize, and one wide character is at least one
+	// ANSI byte, so 2*dstLen+2 bytes cannot truncate anything that would have fit
+	// in the caller's dstLen wide characters.
+	tmp := make([]byte, 2*int(dstLen)+2)
+	r, _, e1 := procExpandEnvStrAWin9x.Call(uintptr(unsafe.Pointer(aSrc)),
+		uintptr(unsafe.Pointer(&tmp[0])), uintptr(len(tmp)))
+	if r == 0 {
+		return 0, errnoReg(e1)
 	}
-	return nb/2 - 1 // characters copied excluding the NUL: the W contract
+	if int(r) > len(tmp) {
+		// It did not fit our generous buffer either, so the caller's buffer
+		// certainly does not: report the required size and let the caller grow and
+		// retry. tmp[:r] below would be OUT OF RANGE here -- the A form returned a
+		// size it did not write, so this guard is a panic fix, not a nitpick.
+		return uint32(r), 0
+	}
+	// tmp[:r] INCLUDES the terminating NUL the A form wrote, and ansiToWideNUL
+	// appends its own -- so trim first, exactly as the RegQueryValueEx/RegEnumValue
+	// path does with the same helper. Skipping the trim put a stray NUL in the
+	// middle of the caller's string and inflated the count by one.
+	nb := dstLen * 2
+	if err := ansiToWideNUL(trimOneNUL(tmp[:r]), (*byte)(unsafe.Pointer(dst)), &nb); err != nil {
+		if e, ok := err.(Errno); ok && e == Errno(errMoreDataWin9x) {
+			// ansiToWideNUL set nb to the wide bytes required. Too small is not an
+			// error in this contract: hand back the character count.
+			return nb / 2, 0
+		}
+		return 0, errnoReg(err)
+	}
+	return nb / 2, 0 // characters stored including the NUL: the W contract
 }
 
 // Win9xRegLoadMUIString has no ANSI twin -- neither form exists on 9x -- so the

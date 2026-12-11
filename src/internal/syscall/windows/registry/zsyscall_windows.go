@@ -134,6 +134,13 @@ func regSetValueEx(key syscall.Handle, valueName *uint16, reserved uint32, vtype
 }
 
 func expandEnvironmentStrings(src *uint16, dst *uint16, size uint32) (n uint32, err error) {
+	if syscall.IsWin9x() { // win98-fork #34: ExpandEnvironmentStringsW is a #120 stub on 9x; GetExpandStringValue runs through here.
+		n, e := syscall.Win9xRegExpandEnvironmentStrings(src, dst, size)
+		if e != 0 {
+			return 0, e
+		}
+		return n, nil
+	}
 	r0, _, e1 := syscall.SyscallN(procExpandEnvironmentStringsW.Addr(), uintptr(unsafe.Pointer(src)), uintptr(unsafe.Pointer(dst)), uintptr(size))
 	n = uint32(r0)
 	if n == 0 {
