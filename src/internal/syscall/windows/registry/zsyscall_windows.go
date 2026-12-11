@@ -50,6 +50,12 @@ var (
 )
 
 func regCreateKeyEx(key syscall.Handle, subkey *uint16, reserved uint32, class *uint16, options uint32, desired uint32, sa *syscall.SecurityAttributes, result *syscall.Handle, disposition *uint32) (regerrno error) {
+	if syscall.IsWin9x() { // win98-fork #31: RegCreateKeyExW is a #120 stub on 9x.
+		if e := syscall.Win9xRegCreateKeyEx(syscall.Handle(key), subkey, reserved, class, options, desired, sa, (*syscall.Handle)(result), disposition); e != 0 {
+			return syscall.Errno(e)
+		}
+		return nil
+	}
 	r0, _, _ := syscall.SyscallN(procRegCreateKeyExW.Addr(), uintptr(key), uintptr(unsafe.Pointer(subkey)), uintptr(reserved), uintptr(unsafe.Pointer(class)), uintptr(options), uintptr(desired), uintptr(unsafe.Pointer(sa)), uintptr(unsafe.Pointer(result)), uintptr(unsafe.Pointer(disposition)))
 	if r0 != 0 {
 		regerrno = syscall.Errno(r0)
@@ -58,6 +64,12 @@ func regCreateKeyEx(key syscall.Handle, subkey *uint16, reserved uint32, class *
 }
 
 func regDeleteKey(key syscall.Handle, subkey *uint16) (regerrno error) {
+	if syscall.IsWin9x() { // win98-fork #31: RegDeleteKeyW is a #120 stub on 9x.
+		if e := syscall.Win9xRegDeleteKey(syscall.Handle(key), subkey); e != 0 {
+			return syscall.Errno(e)
+		}
+		return nil
+	}
 	r0, _, _ := syscall.SyscallN(procRegDeleteKeyW.Addr(), uintptr(key), uintptr(unsafe.Pointer(subkey)))
 	if r0 != 0 {
 		regerrno = syscall.Errno(r0)
@@ -66,6 +78,12 @@ func regDeleteKey(key syscall.Handle, subkey *uint16) (regerrno error) {
 }
 
 func regDeleteValue(key syscall.Handle, name *uint16) (regerrno error) {
+	if syscall.IsWin9x() { // win98-fork #31: RegDeleteValueW is a #120 stub on 9x.
+		if e := syscall.Win9xRegDeleteValue(syscall.Handle(key), name); e != 0 {
+			return syscall.Errno(e)
+		}
+		return nil
+	}
 	r0, _, _ := syscall.SyscallN(procRegDeleteValueW.Addr(), uintptr(key), uintptr(unsafe.Pointer(name)))
 	if r0 != 0 {
 		regerrno = syscall.Errno(r0)
@@ -74,6 +92,12 @@ func regDeleteValue(key syscall.Handle, name *uint16) (regerrno error) {
 }
 
 func regEnumValue(key syscall.Handle, index uint32, name *uint16, nameLen *uint32, reserved *uint32, valtype *uint32, buf *byte, buflen *uint32) (regerrno error) {
+	if syscall.IsWin9x() { // win98-fork #31: RegEnumValueW is a #120 stub; both the name and text data need converting.
+		if e := syscall.Win9xRegEnumValue(syscall.Handle(key), index, name, nameLen, reserved, valtype, buf, buflen); e != 0 {
+			return syscall.Errno(e)
+		}
+		return nil
+	}
 	r0, _, _ := syscall.SyscallN(procRegEnumValueW.Addr(), uintptr(key), uintptr(index), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(nameLen)), uintptr(unsafe.Pointer(reserved)), uintptr(unsafe.Pointer(valtype)), uintptr(unsafe.Pointer(buf)), uintptr(unsafe.Pointer(buflen)))
 	if r0 != 0 {
 		regerrno = syscall.Errno(r0)
@@ -82,6 +106,12 @@ func regEnumValue(key syscall.Handle, index uint32, name *uint16, nameLen *uint3
 }
 
 func regLoadMUIString(key syscall.Handle, name *uint16, buf *uint16, buflen uint32, buflenCopied *uint32, flags uint32, dir *uint16) (regerrno error) {
+	if syscall.IsWin9x() { // win98-fork #31: neither RegLoadMUIStringA nor W exists on 9x and Addr() would panic; report #120.
+		if e := syscall.Win9xRegLoadMUIString(syscall.Handle(key), name, buf, buflen, buflenCopied, flags, dir); e != 0 {
+			return syscall.Errno(e)
+		}
+		return nil
+	}
 	r0, _, _ := syscall.SyscallN(procRegLoadMUIStringW.Addr(), uintptr(key), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(buf)), uintptr(buflen), uintptr(unsafe.Pointer(buflenCopied)), uintptr(flags), uintptr(unsafe.Pointer(dir)))
 	if r0 != 0 {
 		regerrno = syscall.Errno(r0)
@@ -90,6 +120,12 @@ func regLoadMUIString(key syscall.Handle, name *uint16, buf *uint16, buflen uint
 }
 
 func regSetValueEx(key syscall.Handle, valueName *uint16, reserved uint32, vtype uint32, buf *byte, bufsize uint32) (regerrno error) {
+	if syscall.IsWin9x() { // win98-fork #31: RegSetValueExW is a #120 stub; text data is converted wide->ANSI.
+		if e := syscall.Win9xRegSetValueEx(syscall.Handle(key), valueName, reserved, vtype, buf, bufsize); e != 0 {
+			return syscall.Errno(e)
+		}
+		return nil
+	}
 	r0, _, _ := syscall.SyscallN(procRegSetValueExW.Addr(), uintptr(key), uintptr(unsafe.Pointer(valueName)), uintptr(reserved), uintptr(vtype), uintptr(unsafe.Pointer(buf)), uintptr(bufsize))
 	if r0 != 0 {
 		regerrno = syscall.Errno(r0)

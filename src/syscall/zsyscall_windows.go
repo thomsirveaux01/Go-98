@@ -313,6 +313,12 @@ func RegCloseKey(key Handle) (regerrno error) {
 }
 
 func regEnumKeyEx(key Handle, index uint32, name *uint16, nameLen *uint32, reserved *uint32, class *uint16, classLen *uint32, lastWriteTime *Filetime) (regerrno error) {
+	if isWin9x() { // win98-fork #31: RegEnumKeyExW is a #120 stub. Uses RegEnumKeyExA, NOT RegEnumKeyA, which is itself broken on 98.
+		if e := Win9xRegEnumKeyEx(key, index, name, nameLen, reserved, class, classLen, lastWriteTime); e != 0 {
+			return e
+		}
+		return nil
+	}
 	r0, _, _ := SyscallN(procRegEnumKeyExW.Addr(), uintptr(key), uintptr(index), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(nameLen)), uintptr(unsafe.Pointer(reserved)), uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(classLen)), uintptr(unsafe.Pointer(lastWriteTime)))
 	if r0 != 0 {
 		regerrno = Errno(r0)
@@ -321,6 +327,12 @@ func regEnumKeyEx(key Handle, index uint32, name *uint16, nameLen *uint32, reser
 }
 
 func RegOpenKeyEx(key Handle, subkey *uint16, options uint32, desiredAccess uint32, result *Handle) (regerrno error) {
+	if isWin9x() { // win98-fork #31: RegOpenKeyExW is a #120 stub on 9x; the A form works.
+		if e := Win9xRegOpenKeyEx(key, subkey, options, desiredAccess, result); e != 0 {
+			return e
+		}
+		return nil
+	}
 	r0, _, _ := SyscallN(procRegOpenKeyExW.Addr(), uintptr(key), uintptr(unsafe.Pointer(subkey)), uintptr(options), uintptr(desiredAccess), uintptr(unsafe.Pointer(result)))
 	if r0 != 0 {
 		regerrno = Errno(r0)
@@ -329,6 +341,12 @@ func RegOpenKeyEx(key Handle, subkey *uint16, options uint32, desiredAccess uint
 }
 
 func RegQueryInfoKey(key Handle, class *uint16, classLen *uint32, reserved *uint32, subkeysLen *uint32, maxSubkeyLen *uint32, maxClassLen *uint32, valuesLen *uint32, maxValueNameLen *uint32, maxValueLen *uint32, saLen *uint32, lastWriteTime *Filetime) (regerrno error) {
+	if isWin9x() { // win98-fork #31: RegQueryInfoKeyW is a #120 stub; lpcchClass changes unit bytes<->characters.
+		if e := Win9xRegQueryInfoKey(key, class, classLen, reserved, subkeysLen, maxSubkeyLen, maxClassLen, valuesLen, maxValueNameLen, maxValueLen, saLen, lastWriteTime); e != 0 {
+			return e
+		}
+		return nil
+	}
 	r0, _, _ := SyscallN(procRegQueryInfoKeyW.Addr(), uintptr(key), uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(classLen)), uintptr(unsafe.Pointer(reserved)), uintptr(unsafe.Pointer(subkeysLen)), uintptr(unsafe.Pointer(maxSubkeyLen)), uintptr(unsafe.Pointer(maxClassLen)), uintptr(unsafe.Pointer(valuesLen)), uintptr(unsafe.Pointer(maxValueNameLen)), uintptr(unsafe.Pointer(maxValueLen)), uintptr(unsafe.Pointer(saLen)), uintptr(unsafe.Pointer(lastWriteTime)))
 	if r0 != 0 {
 		regerrno = Errno(r0)
@@ -337,6 +355,12 @@ func RegQueryInfoKey(key Handle, class *uint16, classLen *uint32, reserved *uint
 }
 
 func RegQueryValueEx(key Handle, name *uint16, reserved *uint32, valtype *uint32, buf *byte, buflen *uint32) (regerrno error) {
+	if isWin9x() { // win98-fork #31: RegQueryValueExW is a #120 stub; the A form also needs the string data converted.
+		if e := Win9xRegQueryValueEx(key, name, reserved, valtype, buf, buflen); e != 0 {
+			return e
+		}
+		return nil
+	}
 	r0, _, _ := SyscallN(procRegQueryValueExW.Addr(), uintptr(key), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(reserved)), uintptr(unsafe.Pointer(valtype)), uintptr(unsafe.Pointer(buf)), uintptr(unsafe.Pointer(buflen)))
 	if r0 != 0 {
 		regerrno = Errno(r0)
@@ -551,6 +575,9 @@ func CreatePipe(readhandle *Handle, writehandle *Handle, sa *SecurityAttributes,
 }
 
 func CreateProcess(appName *uint16, commandLine *uint16, procSecurity *SecurityAttributes, threadSecurity *SecurityAttributes, inheritHandles bool, creationFlags uint32, env *uint16, currentDir *uint16, startupInfo *StartupInfo, outProcInfo *ProcessInformation) (err error) {
+	if isWin9x() { // win98-fork #31: CreateProcessW is a #120 stub. The A form also needs the environment block converted and CREATE_UNICODE_ENVIRONMENT cleared -- see win9x_exec_windows.go.
+		return win9xCreateProcess(appName, commandLine, procSecurity, threadSecurity, inheritHandles, creationFlags, env, currentDir, startupInfo, outProcInfo)
+	}
 	var _p0 uint32
 	if inheritHandles {
 		_p0 = 1
@@ -629,6 +656,9 @@ func FindClose(handle Handle) (err error) {
 }
 
 func findFirstFile1(name *uint16, data *win32finddata1) (handle Handle, err error) {
+	if isWin9x() { // win98-fork #31: FindFirstFileW is a #120 stub on 9x
+		return win9xFindFirstFile(name, data)
+	}
 	r0, _, e1 := SyscallN(procFindFirstFileW.Addr(), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(data)))
 	handle = Handle(r0)
 	if handle == InvalidHandle {
@@ -638,6 +668,9 @@ func findFirstFile1(name *uint16, data *win32finddata1) (handle Handle, err erro
 }
 
 func findNextFile1(handle Handle, data *win32finddata1) (err error) {
+	if isWin9x() { // win98-fork #31: FindNextFileW is a #120 stub on 9x
+		return win9xFindNextFile(handle, data)
+	}
 	r1, _, e1 := SyscallN(procFindNextFileW.Addr(), uintptr(handle), uintptr(unsafe.Pointer(data)))
 	if r1 == 0 {
 		err = errnoErr(e1)

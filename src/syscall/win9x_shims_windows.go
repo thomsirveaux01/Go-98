@@ -27,6 +27,8 @@ var (
 	procGetEnvironmentStringsAWin9x  = win9xKernel32.NewProc("GetEnvironmentStringsA")
 	procSetFilePointerWin9x          = win9xKernel32.NewProc("SetFilePointer") // fork#24
 	procSetEndOfFileWin9x            = win9xKernel32.NewProc("SetEndOfFile")   // fork#26
+	procFindFirstFileAWin9x          = win9xKernel32.NewProc("FindFirstFileA") // fork#31
+	procFindNextFileAWin9x           = win9xKernel32.NewProc("FindNextFileA")  // fork#31
 )
 
 // win9xSetFilePointerEx: SetFilePointerEx is NT-only -- measured MISS on our
@@ -312,15 +314,45 @@ func win9xGetEnvironmentVariable(name *uint16, buffer *uint16, size uint32) (n u
 	if cerr != nil {
 		return 0, cerr
 	}
-	ansiBuf := make([]byte, size+1)
-	r, _, e1 := procGetEnvironmentVariableAWin9x.Call(uintptr(unsafe.Pointer(aName)),
-		uintptr(unsafe.Pointer(&ansiBuf[0])), uintptr(size))
+	// Read into a buffer we own, sized in WIDE characters, not into the caller's
+	// buffer at the caller's size. GetEnvironmentVariableA does not truncate: if
+	// lpBuffer is too small it writes nothing and returns the required size, so
+	// converting the caller's buffer after such a call yields an empty string and
+	// no error. syscall.Getenv opens with 100 characters, so this silently read
+	// every long variable (PATH among them) as empty. The ANSI form of a value
+	// never needs more bytes than the wide form needs characters, so size*2 is
+	// always enough for what will fit, and anything beyond it is reported.
+	want := int(size)*2 + 2
+	if want < 512 {
+		want = 512
+	}
+	ansiBuf := make([]byte, want)
+	// SyscallN, not proc.Call: LazyProc.Call's third return is an `error` that
+	// boxes GetLastError, so `e1 == 0` below cannot compile and `e1 != nil` would
+	// be wrong (a boxed Errno(0) in an interface is NON-NIL). SyscallN returns a
+	// comparable Errno -- the same reason fork#30 next door uses it.
+	r, _, e1 := SyscallN(procGetEnvironmentVariableAWin9x.Addr(),
+		uintptr(unsafe.Pointer(aName)),
+		uintptr(unsafe.Pointer(&ansiBuf[0])), uintptr(want))
 	if r == 0 {
+		// r == 0 means two different things and GetLastError tells them apart:
+		// the variable does not exist (code set), or it exists and is empty
+		// (code clear). Returning a boxed Errno(0) as an error would report the
+		// second case as a failure, which is the trap rules.md warns about.
+		if e1 == 0 {
+			return 0, nil
+		}
 		return 0, e1
+	}
+	if int(r) >= want {
+		// Larger than anything we can hold: hand back the required size with
+		// ERROR_MORE_DATA, which is what GetEnvironmentVariableW does and what
+		// makes syscall.Getenv allocate a bigger buffer and retry.
+		return uint32(r), Errno(234)
 	}
 	n = win9xANSIToUTF16(&ansiBuf[0], buffer, size)
 	if n == 0 {
-		return 0, Errno(234) // ERROR_MORE_DATA
+		return 0, Errno(234) // ERROR_MORE_DATA: it fits in ANSI but not in wide
 	}
 	return n, nil
 }
@@ -371,5 +403,99 @@ func win9xSetEnvironmentVariable(name *uint16, value *uint16) error {
 		}
 		return e1
 	}
+	return nil
+}
+
+// ---- fork#31: FindFirstFileW / FindNextFileW -------------------------------
+//
+// Measured #120 on Win98 SE with the A twin returning a valid handle (docs/18,
+// T31). Note what this does and does not fix: `os.ReadDir` does NOT go through
+// FindFirstFile in this Go version -- it opens the directory with
+// FILE_FLAG_BACKUP_SEMANTICS and then calls GetFileInformationByHandleEx, both
+// of which are separate problems (rules.md, "os.ReadDir fails ... #5"). This
+// shim serves the callers that really do use it, chiefly os.Stat's reparse-point
+// branch and filepath.Glob.
+
+// win9xFindDataA is WIN32_FIND_DATAA. The only difference from the W form is the
+// two fixed character arrays, so every offset before cFileName is identical and
+// the size after it differs. The trailing padding is Go's, computed the same way
+// the C compiler computes it (struct alignment 4, so 318 rounds to 320); the
+// size pin below is what catches a mistake, because a short struct here is a
+// write past the end of what the OS fills.
+type win9xFindDataA struct {
+	FileAttributes    uint32
+	CreationTime      Filetime
+	LastAccessTime    Filetime
+	LastWriteTime     Filetime
+	FileSizeHigh      uint32
+	FileSizeLow       uint32
+	Reserved0         uint32
+	Reserved1         uint32
+	FileName          [MAX_PATH]byte
+	AlternateFileName [14]byte
+}
+
+// Compile-time size pins, TWO-SIDED on purpose. A one-sided pin (size minus the
+// expected value, as an array length) only fails when the struct is too small;
+// a struct that is too big compiles, and the OS then writes less than we modelled
+// rather than less than we hand it -- which reads back as garbage, not as a build
+// failure. Both directions must be checked.
+const (
+	findDataASize = int(unsafe.Sizeof(win9xFindDataA{}))
+	findDataWSize = int(unsafe.Sizeof(win32finddata1{}))
+)
+
+var (
+	_ [findDataASize - 320]int8
+	_ [320 - findDataASize]int8
+	_ [findDataWSize - 592]int8
+	_ [592 - findDataWSize]int8
+)
+
+// win9xFillFromFindDataA copies an A result into the caller's W struct. Only the
+// two name fields need converting; the timestamps and sizes are byte-identical.
+func win9xFillFromFindDataA(a *win9xFindDataA, dst *win32finddata1) {
+	dst.FileAttributes = a.FileAttributes
+	dst.CreationTime = a.CreationTime
+	dst.LastAccessTime = a.LastAccessTime
+	dst.LastWriteTime = a.LastWriteTime
+	dst.FileSizeHigh = a.FileSizeHigh
+	dst.FileSizeLow = a.FileSizeLow
+	dst.Reserved0 = a.Reserved0
+	dst.Reserved1 = a.Reserved1
+	// The A arrays are NUL-terminated and shorter in bytes than the W arrays are
+	// in characters, so the conversion always fits. Pre-zero the first character
+	// rather than trusting the caller to have zeroed its struct: win9xANSIToUTF16
+	// writes nothing for an empty input, and cAlternate legitimately is empty for
+	// a long filename that has no 8.3 form.
+	dst.FileName[0] = 0
+	win9xANSIToUTF16(&a.FileName[0], &dst.FileName[0], MAX_PATH)
+	dst.AlternateFileName[0] = 0
+	win9xANSIToUTF16(&a.AlternateFileName[0], &dst.AlternateFileName[0], 14)
+}
+
+func win9xFindFirstFile(name *uint16, data *win32finddata1) (handle Handle, err error) {
+	aName, cerr := win9xUTF16ToANSI(name)
+	if cerr != nil {
+		return InvalidHandle, cerr
+	}
+	var a win9xFindDataA
+	r, _, e1 := SyscallN(procFindFirstFileAWin9x.Addr(), uintptr(unsafe.Pointer(aName)),
+		uintptr(unsafe.Pointer(&a)))
+	if r == ^uintptr(0) {
+		return InvalidHandle, e1
+	}
+	win9xFillFromFindDataA(&a, data)
+	return Handle(r), nil
+}
+
+func win9xFindNextFile(handle Handle, data *win32finddata1) (err error) {
+	var a win9xFindDataA
+	r, _, e1 := SyscallN(procFindNextFileAWin9x.Addr(), uintptr(handle),
+		uintptr(unsafe.Pointer(&a)))
+	if r == 0 {
+		return e1
+	}
+	win9xFillFromFindDataA(&a, data)
 	return nil
 }

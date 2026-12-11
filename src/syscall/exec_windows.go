@@ -382,19 +382,44 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 			defer DuplicateHandle(parentProcess, fd[i], 0, nil, 0, false, DUPLICATE_CLOSE_SOURCE)
 		}
 	}
-	procAttrList, err := newProcThreadAttributeList(2)
-	if err != nil {
-		return 0, 0, err
+	// win98-fork #31: Windows 9x has no process attribute lists at all.
+	// InitializeProcThreadAttributeList and UpdateProcThreadAttribute do not exist
+	// there (#127, measured), and _EXTENDED_STARTUPINFO_PRESENT tells CreateProcess
+	// to read a STARTUPINFOEX that 9x has never heard of. So on 9x: build a plain
+	// STARTUPINFOW, set no extended flag, and let bInheritHandles do the work a
+	// handle list would have done.
+	//
+	// This branch, not the CreateProcessW shim, is what unblocks os/exec: the
+	// attribute list is built BEFORE CreateProcess is reached, so on an unpatched
+	// tree every exec failed here and the #120 stub was never even hit.
+	onWin9x := isWin9x()
+
+	var procAttrList *procThreadAttributeListContainer
+	var siEx *_STARTUPINFOEXW
+	si := new(StartupInfo)
+	if onWin9x {
+		si.Cb = uint32(unsafe.Sizeof(*si))
+	} else {
+		procAttrList, err = newProcThreadAttributeList(2)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer procAttrList.delete()
+		siEx = new(_STARTUPINFOEXW)
+		si = &siEx.StartupInfo
+		si.Cb = uint32(unsafe.Sizeof(*siEx))
 	}
-	defer procAttrList.delete()
-	si := new(_STARTUPINFOEXW)
-	si.Cb = uint32(unsafe.Sizeof(*si))
 	si.Flags = STARTF_USESTDHANDLES
 	if sys.HideWindow {
 		si.Flags |= STARTF_USESHOWWINDOW
 		si.ShowWindow = SW_HIDE
 	}
 	if sys.ParentProcess != 0 {
+		if onWin9x {
+			// Reparenting is a handle-list attribute and 9x has neither. Refuse
+			// rather than start a child whose parent is silently the wrong process.
+			return 0, 0, EWINDOWS
+		}
 		err = procAttrList.update(_PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, unsafe.Pointer(&sys.ParentProcess), unsafe.Sizeof(sys.ParentProcess))
 		if err != nil {
 			return 0, 0, err
@@ -419,8 +444,11 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 
 	willInheritHandles := len(fd) > 0 && !sys.NoInheritHandles
 
-	// Do not accidentally inherit more than these handles.
-	if willInheritHandles {
+	// Do not accidentally inherit more than these handles. On 9x there is no way to
+	// say "only these": bInheritHandles passes every inheritable handle the process
+	// holds. Go marks exactly the handles it wants passed as inheritable, so the set
+	// is the same in practice; the guarantee is weaker, and 9x is why.
+	if willInheritHandles && !onWin9x {
 		err = procAttrList.update(_PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&fd[0]), uintptr(len(fd))*unsafe.Sizeof(fd[0]))
 		if err != nil {
 			return 0, 0, err
@@ -432,13 +460,31 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 		return 0, 0, err
 	}
 
-	si.ProcThreadAttributeList = procAttrList.list()
+	if !onWin9x {
+		siEx.ProcThreadAttributeList = procAttrList.list()
+	}
 	pi := new(ProcessInformation)
-	flags := sys.CreationFlags | CREATE_UNICODE_ENVIRONMENT | _EXTENDED_STARTUPINFO_PRESENT
+	flags := sys.CreationFlags
+	if !onWin9x {
+		// On 9x NEITHER flag is set here: win9xCreateProcess converts the wide block
+		// to ANSI and clears CREATE_UNICODE_ENVIRONMENT itself, and
+		// _EXTENDED_STARTUPINFO_PRESENT would point the kernel at a structure we are
+		// deliberately not building.
+		flags |= CREATE_UNICODE_ENVIRONMENT | _EXTENDED_STARTUPINFO_PRESENT
+	}
+	var envPtr *uint16
+	if len(envBlock) > 0 {
+		envPtr = &envBlock[0]
+	}
 	if sys.Token != 0 {
-		err = CreateProcessAsUser(sys.Token, argv0p, argvp, sys.ProcessAttributes, sys.ThreadAttributes, willInheritHandles, flags, &envBlock[0], dirp, &si.StartupInfo, pi)
+		if onWin9x {
+			// CreateProcessAsUser is NT-only. Calling it through LazyProc would PANIC
+			// on the missing export rather than return an error, so refuse here.
+			return 0, 0, EWINDOWS
+		}
+		err = CreateProcessAsUser(sys.Token, argv0p, argvp, sys.ProcessAttributes, sys.ThreadAttributes, willInheritHandles, flags, envPtr, dirp, si, pi)
 	} else {
-		err = CreateProcess(argv0p, argvp, sys.ProcessAttributes, sys.ThreadAttributes, willInheritHandles, flags, &envBlock[0], dirp, &si.StartupInfo, pi)
+		err = CreateProcess(argv0p, argvp, sys.ProcessAttributes, sys.ThreadAttributes, willInheritHandles, flags, envPtr, dirp, si, pi)
 	}
 	if err != nil {
 		return 0, 0, err
