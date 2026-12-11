@@ -23,6 +23,7 @@ var (
 	procGetFileAttributesExAWin9x    = win9xKernel32.NewProc("GetFileAttributesExA")
 	procGetTempPathAWin9x            = win9xKernel32.NewProc("GetTempPathA")
 	procGetEnvironmentVariableAWin9x = win9xKernel32.NewProc("GetEnvironmentVariableA")
+	procSetEnvironmentVariableAWin9x = win9xKernel32.NewProc("SetEnvironmentVariableA") // fork#30
 	procGetEnvironmentStringsAWin9x  = win9xKernel32.NewProc("GetEnvironmentStringsA")
 	procSetFilePointerWin9x          = win9xKernel32.NewProc("SetFilePointer") // fork#24
 	procSetEndOfFileWin9x            = win9xKernel32.NewProc("SetEndOfFile")   // fork#26
@@ -322,4 +323,53 @@ func win9xGetEnvironmentVariable(name *uint16, buffer *uint16, size uint32) (n u
 		return 0, Errno(234) // ERROR_MORE_DATA
 	}
 	return n, nil
+}
+
+// win9xSetEnvironmentVariable is the write half of the env pair above, and
+// fork#30. SetEnvironmentVariableW is a #120 stub on Win9x -- measured
+// 2026-12-11 on a Win98 SE guest, where os.Setenv returned
+// "setenv: winapi error #120" -- while this guest's kernel32.dll export table
+// (parsed with pefile, 745 exports, not a string scan) shows
+// SetEnvironmentVariableA PRESENT. Present-and-stubbed versus present-and-
+// working is the whole reason the export table gets checked and the API still
+// gets measured.
+//
+// Without it a Go program on 9x can read its environment (fork#22 shimmed the
+// read side) but can never change it, which is precisely why crypto/x509 could
+// not be pointed at a PEM bundle of trust anchors: os.Setenv("SSL_CERT_FILE")
+// failed, x509 saw no override, and the caller silently kept using an empty
+// pool.
+//
+// BOOL SetEnvironmentVariableA(LPCSTR lpName, LPCSTR lpValue): non-zero on
+// success. lpValue == NULL DELETES the variable, which is the contract
+// syscall.Unsetenv depends on, because that is what it passes here.
+//
+// SyscallN, not Proc.Call: Call's error is always non-nil (it boxes
+// GetLastError), so testing it would call every successful set a failure -- the
+// same reason win9xSetFilePointerEx above uses SyscallN.
+func win9xSetEnvironmentVariable(name *uint16, value *uint16) error {
+	aName, cerr := win9xUTF16ToANSI(name)
+	if cerr != nil {
+		return cerr
+	}
+	var aValue *byte
+	if value != nil {
+		aValue, cerr = win9xUTF16ToANSI(value)
+		if cerr != nil {
+			return cerr
+		}
+	}
+	r, _, e1 := SyscallN(procSetEnvironmentVariableAWin9x.Addr(),
+		uintptr(unsafe.Pointer(aName)), uintptr(unsafe.Pointer(aValue)))
+	if r == 0 {
+		if e1 == 0 {
+			// Never return a zero Errno through an error interface: a boxed
+			// Errno(0) is NON-NIL, so the caller would report a failure that
+			// did not happen. The API said no and did not set an error code;
+			// say so with something that is genuinely an error.
+			return EAGAIN
+		}
+		return e1
+	}
+	return nil
 }

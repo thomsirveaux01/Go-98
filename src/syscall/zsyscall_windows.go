@@ -1102,6 +1102,9 @@ func SetEndOfFile(handle Handle) (err error) {
 }
 
 func SetEnvironmentVariable(name *uint16, value *uint16) (err error) {
+	if isWin9x() { // win98-fork #30: the W form is a #120 stub on 9x; the A twin works
+		return win9xSetEnvironmentVariable(name, value)
+	}
 	r1, _, e1 := SyscallN(procSetEnvironmentVariableW.Addr(), uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(value)))
 	if r1 == 0 {
 		err = errnoErr(e1)
