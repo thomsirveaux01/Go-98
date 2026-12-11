@@ -529,6 +529,19 @@ func Win9xRegQueryInfoKey(key Handle, class *uint16, classLen *uint32, reserved 
 		uintptr(unsafe.Pointer(maxValueLen)), uintptr(unsafe.Pointer(saLen)),
 		uintptr(unsafe.Pointer(lastWriteTime)))
 	if r0 != 0 {
+		// On the too-small path the W form STILL reports how much room the class
+		// needs -- RegQueryInfoKeyW: "If the buffer is not big enough, the function
+		// returns ERROR_MORE_DATA, and the variable contains the size of the string,
+		// in characters, without counting the terminating null character" -- because a
+		// caller that probed with a zero length has nothing to allocate from otherwise.
+		// The A form put that number in our own length variable; hand it across before
+		// returning the error. The unit is the same on both paths (bytes without the
+		// NUL for A, characters without the NUL for W), so it copies unchanged.
+		// No in-tree caller probes this way -- Stat and ReadKeyNames both pass
+		// (nil, nil) -- but the contract is the contract.
+		if cls != nil && classLen != nil {
+			*classLen = *clp
+		}
 		return Errno(r0)
 	}
 	if cls != nil { // *clp is the API's updated byte count, not the size we passed in
