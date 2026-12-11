@@ -132,15 +132,35 @@ func win9xCreateFile(name *uint16, access, mode uint32, sa *SecurityAttributes, 
 }
 
 func win9xGetCurrentDirectory(buflen uint32, buf *uint16) (n uint32, err error) {
-	ansiBuf := make([]byte, buflen+1)
-	r, _, e1 := procGetCurrentDirectoryAWin9x.Call(uintptr(buflen), uintptr(unsafe.Pointer(&ansiBuf[0])))
+	// A too-small buffer is NOT an error here: "If the buffer that is pointed to by
+	// lpBuffer is not large enough, the return value specifies the required size of
+	// the buffer, in characters, including the null-terminating character"
+	// (MS Learn, GetCurrentDirectory). Returning an error -- which this shim used to
+	// do -- breaks the size-probe idiom the documentation recommends (call with
+	// (0, NULL), allocate, call again), and converting whatever the API left
+	// untouched in the buffer would hand the caller garbage as if it were a path.
+	//
+	// Go's generated W wrapper for this call has no failretval, so the real path
+	// never returns an error at all; the r == 0 branch below is this function's one
+	// deliberate deviation, kept because a boxed errno tells a caller more than a
+	// bare 0 does.
+	var p *byte
+	if buflen > 0 {
+		ansiBuf := make([]byte, buflen+1)
+		p = &ansiBuf[0]
+	}
+	r, _, e1 := procGetCurrentDirectoryAWin9x.Call(uintptr(buflen), uintptr(unsafe.Pointer(p)))
 	if r == 0 {
 		return 0, e1
 	}
-	// r = chars copied (ANSI, no NUL). Convert into wide buf.
-	n = win9xANSIToUTF16(&ansiBuf[0], buf, buflen)
+	if r > uintptr(buflen) {
+		return uint32(r), nil // the required size; nothing was written
+	}
+	// r = chars copied (ANSI, no NUL). Convert into wide buf; the count carries over
+	// unchanged because CP_ACP maps one byte to one character.
+	n = win9xANSIToUTF16(p, buf, buflen)
 	if n == 0 {
-		return uint32(r), Errno(123) // ERROR_INVALID_NAME
+		return 0, Errno(123) // ERROR_INVALID_NAME
 	}
 	return n, nil
 }
@@ -235,12 +255,24 @@ func win9xGetFileAttributesEx(name *uint16, info *byte) (err error) {
 }
 
 func win9xGetTempPath(buflen uint32, buf *uint16) (n uint32, err error) {
-	ansiBuf := make([]byte, buflen+1)
-	r, _, e1 := procGetTempPathAWin9x.Call(uintptr(buflen), uintptr(unsafe.Pointer(&ansiBuf[0])))
+	// Same shape and the same mistake as win9xGetCurrentDirectory above, and
+	// documented just as plainly: "If the return value is greater than
+	// nBufferLength, the return value is the length, in TCHARs, of the buffer
+	// required to hold the path" (MS Learn, GetTempPathW). Not an error, and nothing
+	// was copied. The maximum possible return value is MAX_PATH+1 (261).
+	var p *byte
+	if buflen > 0 {
+		ansiBuf := make([]byte, buflen+1)
+		p = &ansiBuf[0]
+	}
+	r, _, e1 := procGetTempPathAWin9x.Call(uintptr(buflen), uintptr(unsafe.Pointer(p)))
 	if r == 0 {
 		return 0, e1
 	}
-	n = win9xANSIToUTF16(&ansiBuf[0], buf, buflen)
+	if r > uintptr(buflen) {
+		return uint32(r), nil // the required size; nothing was written
+	}
+	n = win9xANSIToUTF16(p, buf, buflen)
 	if n == 0 {
 		return 0, Errno(123) // ERROR_INVALID_NAME
 	}
