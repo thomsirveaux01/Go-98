@@ -372,6 +372,19 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 	if sys.ParentProcess != 0 {
 		parentProcess = sys.ParentProcess
 	}
+	// win98-fork #39: computed before the duplicates are made, because their
+	// cleanup below is the part that differs between 9x and NT.
+	onWin9x := isWin9x()
+	if onWin9x && sys.ParentProcess != 0 {
+		// Refuse reparenting HERE, before any duplicate exists. fork#31 refused it
+		// too, but only after the loop below, which had already duplicated the std
+		// handles into the FOREIGN process -- and on 9x the cleanup below is
+		// CloseHandle, which would then close whatever handle in OUR process happens
+		// to share that numeric value. Same verdict as fork#31, reached before the
+		// handles exist, which is what makes CloseHandle correct to use.
+		return 0, 0, EWINDOWS
+	}
+
 	fd := make([]Handle, len(attr.Files))
 	for i := range attr.Files {
 		if attr.Files[i] > 0 {
@@ -379,7 +392,32 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 			if err != nil {
 				return 0, 0, err
 			}
-			defer DuplicateHandle(parentProcess, fd[i], 0, nil, 0, false, DUPLICATE_CLOSE_SOURCE)
+			// Close the inheritable duplicate once CreateProcess has returned.
+			//
+			// Upstream closes it with DUPLICATE_CLOSE_SOURCE, the NT idiom for
+			// "close the source handle", which also covers the case where the
+			// duplicate lives in a DIFFERENT process (reparenting). On 9x that call
+			// fails with #6 ERROR_INVALID_HANDLE and leaves the handle OPEN --
+			// measured on Win98 SE by probe/t44 v7: 9d (idiom r=0 #6, and the
+			// duplicate is still duplicable afterwards), 9f (a reader stays blocked
+			// 10 s after the idiom "closes" the only remaining writer), 9g (plain
+			// CloseHandle on the same dup does drop the writer: EOF arrives).
+			//
+			// This is a deferred call, so the failure was DISCARDED, and the
+			// consequence is not cosmetic: the leaked duplicate is a live write end
+			// of the very pipe os/exec is capturing, so the pipe never reports EOF,
+			// the copy goroutine parks in ReadFile forever, and (*Cmd).Wait never
+			// returns. Root cause of every os/exec capture hang on 98 (probe/t44
+			// group 6: 6f, 6j, 6k; 9h shows the leak through the real exec path).
+			//
+			// CloseHandle is equivalent here: fork#31 refuses reparenting on 9x
+			// (EWINDOWS below), so parentProcess is always GetCurrentProcess() and
+			// this handle is ours to close.
+			if onWin9x {
+				defer CloseHandle(fd[i])
+			} else {
+				defer DuplicateHandle(parentProcess, fd[i], 0, nil, 0, false, DUPLICATE_CLOSE_SOURCE)
+			}
 		}
 	}
 	// win98-fork #31: Windows 9x has no process attribute lists at all.
@@ -392,7 +430,9 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 	// This branch, not the CreateProcessW shim, is what unblocks os/exec: the
 	// attribute list is built BEFORE CreateProcess is reached, so on an unpatched
 	// tree every exec failed here and the #120 stub was never even hit.
-	onWin9x := isWin9x()
+	//
+	// win98-fork #39: onWin9x is computed above, before the handle duplicates, so
+	// their cleanup can branch too.
 
 	var procAttrList *procThreadAttributeListContainer
 	var siEx *_STARTUPINFOEXW
@@ -416,8 +456,9 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 	}
 	if sys.ParentProcess != 0 {
 		if onWin9x {
-			// Reparenting is a handle-list attribute and 9x has neither. Refuse
-			// rather than start a child whose parent is silently the wrong process.
+			// Unreachable since win98-fork #39 moved this refusal above the handle
+			// duplicates; kept so the constraint is still stated where the attribute
+			// it belongs to is used.
 			return 0, 0, EWINDOWS
 		}
 		err = procAttrList.update(_PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, unsafe.Pointer(&sys.ParentProcess), unsafe.Sizeof(sys.ParentProcess))
