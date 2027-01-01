@@ -352,6 +352,15 @@ func GetCurrentThread() (pseudoHandle syscall.Handle, err error) {
 }
 
 func GetFileInformationByHandleEx(handle syscall.Handle, class uint32, info *byte, bufsize uint32) (err error) {
+	// go98-patch (g98#101): this export is absent on Win2K's kernel32
+	// (measured 2026-12-18 off the build box's kernel32.dll), and
+	// LazyProc.Addr() PANICS on a missing procedure -- which kills the
+	// process at the call site instead of letting the caller's error path
+	// run. Return ERROR_CALL_NOT_IMPLEMENTED instead; on Win9x and Win7+
+	// the export is present and behavior is unchanged.
+	if procGetFileInformationByHandleEx.Find() != nil {
+		return syscall.Errno(120)
+	}
 	r1, _, e1 := syscall.SyscallN(procGetFileInformationByHandleEx.Addr(), uintptr(handle), uintptr(class), uintptr(unsafe.Pointer(info)), uintptr(bufsize))
 	if r1 == 0 {
 		err = errnoErr(e1)
@@ -371,6 +380,15 @@ func GetFileSizeEx(handle syscall.Handle, size *int64) (err error) {
 }
 
 func GetFinalPathNameByHandle(file syscall.Handle, filePath *uint16, filePathSize uint32, flags uint32) (n uint32, err error) {
+	// go98-patch (g98#101): this export is absent on Win2K's kernel32
+	// (measured 2026-12-18 off the build box's kernel32.dll), and
+	// LazyProc.Addr() PANICS on a missing procedure -- which kills the
+	// process at the call site instead of letting the caller's error path
+	// run. Return ERROR_CALL_NOT_IMPLEMENTED instead; on Win9x and Win7+
+	// the export is present and behavior is unchanged.
+	if procGetFinalPathNameByHandleW.Find() != nil {
+		return 0, syscall.Errno(120)
+	}
 	r0, _, e1 := syscall.SyscallN(procGetFinalPathNameByHandleW.Addr(), uintptr(file), uintptr(unsafe.Pointer(filePath)), uintptr(filePathSize), uintptr(flags))
 	n = uint32(r0)
 	if n == 0 {
@@ -413,6 +431,15 @@ func GetOverlappedResult(handle syscall.Handle, overlapped *syscall.Overlapped, 
 }
 
 func GetTempPath2(buflen uint32, buf *uint16) (n uint32, err error) {
+	// go98-patch (g98#101): this export is absent on Win2K's kernel32
+	// (measured 2026-12-18 off the build box's kernel32.dll), and
+	// LazyProc.Addr() PANICS on a missing procedure -- which kills the
+	// process at the call site instead of letting the caller's error path
+	// run. Return ERROR_CALL_NOT_IMPLEMENTED instead; on Win9x and Win7+
+	// the export is present and behavior is unchanged.
+	if procGetTempPath2W.Find() != nil {
+		return 0, syscall.Errno(120)
+	}
 	r0, _, e1 := syscall.SyscallN(procGetTempPath2W.Addr(), uintptr(buflen), uintptr(unsafe.Pointer(buf)))
 	n = uint32(r0)
 	if n == 0 {
@@ -422,6 +449,15 @@ func GetTempPath2(buflen uint32, buf *uint16) (n uint32, err error) {
 }
 
 func GetVolumeInformationByHandle(file syscall.Handle, volumeNameBuffer *uint16, volumeNameSize uint32, volumeNameSerialNumber *uint32, maximumComponentLength *uint32, fileSystemFlags *uint32, fileSystemNameBuffer *uint16, fileSystemNameSize uint32) (err error) {
+	// go98-patch (g98#101): this export is absent on Win2K's kernel32
+	// (measured 2026-12-18 off the build box's kernel32.dll), and
+	// LazyProc.Addr() PANICS on a missing procedure -- which kills the
+	// process at the call site instead of letting the caller's error path
+	// run. Return ERROR_CALL_NOT_IMPLEMENTED instead; on Win9x and Win7+
+	// the export is present and behavior is unchanged.
+	if procGetVolumeInformationByHandleW.Find() != nil {
+		return syscall.Errno(120)
+	}
 	r1, _, e1 := syscall.SyscallN(procGetVolumeInformationByHandleW.Addr(), uintptr(file), uintptr(unsafe.Pointer(volumeNameBuffer)), uintptr(volumeNameSize), uintptr(unsafe.Pointer(volumeNameSerialNumber)), uintptr(unsafe.Pointer(maximumComponentLength)), uintptr(unsafe.Pointer(fileSystemFlags)), uintptr(unsafe.Pointer(fileSystemNameBuffer)), uintptr(fileSystemNameSize))
 	if r1 == 0 {
 		err = errnoErr(e1)

@@ -41,7 +41,18 @@ type osversioninfoa struct {
 }
 
 // getSystemVerifyFlag returns true when the platform (CryptoAPI) verifier
-// must be skipped — i.e. we are running on Windows 9x/ME.
+// must be skipped — i.e. we are running on Windows 9x/ME, or on NT below
+// Vista (NT4/2000/XP/2003).
+//
+// win98se-fork W2K bring-up (g98#101, measured 2026-12-19 on win2k-ts98):
+// W2K SP4's crypt32.dll DOES export CertGetCertificateChain (checked the
+// guest's own DLL export table — the "Windows XP+" doc table is not the
+// truth), yet systemVerify still faults the process on W2K: nil-deref AV at
+// root_windows.go:263 (the LowerQualityChains/unsafe.Slice region), addr=0x1
+// — consistent with W2K's older, smaller CERT_CHAIN_CONTEXT leaving the
+// newer Go struct fields garbage. The pure-Go verifier plus baked roots is
+// the proven path (9x runs on it today), so the CryptoAPI verifier stays
+// off everywhere below Vista.
 func getSystemVerifyFlag() bool {
 	skipSystemVerifyOnce.Do(func() {
 		kernel32 := syscall.NewLazyDLL("kernel32.dll")
@@ -49,7 +60,13 @@ func getSystemVerifyFlag() bool {
 		var vi osversioninfoa
 		vi.dwOSVersionInfoSize = uint32(unsafe.Sizeof(vi))
 		r, _, _ := gve.Call(uintptr(unsafe.Pointer(&vi)))
-		skipSystemVerify = r != 0 && vi.dwPlatformId == 1 // VER_PLATFORM_WIN32_WINDOWS
+		if r == 0 {
+			return
+		}
+		// 9x/ME: VER_PLATFORM_WIN32_WINDOWS (the original gate).
+		// NT below Vista (platform 2, major <= 5: NT4/2000/XP/2003): new gate.
+		skipSystemVerify = vi.dwPlatformId == 1 ||
+			(vi.dwPlatformId == 2 && vi.dwMajorVersion <= 5)
 	})
 	return skipSystemVerify
 }

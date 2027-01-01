@@ -37,7 +37,10 @@ const (
 //go:cgo_import_dynamic runtime._GetEnvironmentStringsA GetEnvironmentStringsA%0 "kernel32.dll"
 //go:cgo_import_dynamic runtime._FreeEnvironmentStringsA FreeEnvironmentStringsA%1 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetVersionExA GetVersionExA%1 "kernel32.dll"
-//go:cgo_import_dynamic runtime._GetErrorMode GetErrorMode%0 "kernel32.dll"
+// win98se-fork (g98#101): _GetErrorMode import removed — Win2K kernel32.dll
+// does not export GetErrorMode (measured 2026-12-18), and an unresolvable
+// static import stops the whole binary loading there. preventErrorDialogs
+// now uses the SetErrorMode return value instead (signal_windows.go).
 // win98se-fork D-3: fs:0x34 garbage on Win98; use the real API
 //go:cgo_import_dynamic runtime._GetLastError GetLastError%0 "kernel32.dll"
 //go:cgo_import_dynamic runtime._GetProcAddress GetProcAddress%2 "kernel32.dll"
@@ -108,7 +111,6 @@ var (
 	_GetEnvironmentStringsA,
 	_FreeEnvironmentStringsA,
 	_GetVersionExA,
-	_GetErrorMode,
 	_GetLastError,
 	_GetProcAddress,
 	_GetProcessAffinityMask,

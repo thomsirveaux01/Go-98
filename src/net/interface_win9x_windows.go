@@ -63,9 +63,11 @@
 package net
 
 import (
+	"internal/syscall/windows"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -479,6 +481,15 @@ func win9xInterfaceTable(ifindex int) ([]Interface, error) {
 	return out, nil
 }
 
+// win9xOnNT reports whether this is an NT-based Windows (major version >= 5).
+// Version() reads RtlGetVersion via ntdll; on Win9x the export is absent and
+// the fork's getVersionInfo returns a zeroed struct (major 0), so this is a
+// clean 9x-vs-NT discriminator inside the net package.
+var win9xOnNT = sync.OnceValue(func() bool {
+	major, _, _ := windows.Version()
+	return major >= 5
+})
+
 // win9xInterfaceFor builds the Interface for one decoded adapter record.
 func win9xInterfaceFor(ad win9xAdapter) Interface {
 	ifi := Interface{Index: int(ad.index), Name: ad.name}
@@ -501,6 +512,20 @@ func win9xInterfaceFor(ad win9xAdapter) Interface {
 		// positively says down, so a parse miss cannot hide a live interface.
 		if mib.operStatus == 1 {
 			ifi.Flags |= FlagUp | FlagRunning
+		} else if win9xOnNT() {
+			// win98se-fork: NT (measured on Windows 2000 SP4, win2k-ts98,
+			// 2026-12-19) reports dwOperStatus=5 (dormant) for EVERY row of
+			// GetIfTable -- including the live NIC carrying the DHCP lease and
+			// the loopback, which is never down. Treating anything but 1 as
+			// down there left net.Interfaces() reporting no up interface, so
+			// tailscale's netmon paused the control client forever (silent
+			// Login hang). On NT only a positive IfOperStatusDown(2) counts
+			// as down; the strict 9x rule above is unchanged.
+			if mib.operStatus == 2 {
+				ifi.Flags &^= FlagUp | FlagRunning
+			} else {
+				ifi.Flags |= FlagUp | FlagRunning
+			}
 		} else if haveMib && mib.typ == ad.typ {
 			ifi.Flags &^= FlagUp | FlagRunning
 		}

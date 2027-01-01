@@ -502,7 +502,17 @@ func CancelIo(s Handle) (err error) {
 }
 
 func CancelIoEx(s Handle, o *Overlapped) (err error) {
-	if isWin9x() { // win98-fork #32: CancelIoEx is Vista+ and procCancelIoEx.Addr() PANICS with #127 on 9x. Falls back to CancelIo -- see win9xCancelIoEx.
+	// win98-fork #32: CancelIoEx is Vista+ and procCancelIoEx.Addr() PANICS
+	// with #127 on 9x. Falls back to CancelIo -- see win9xCancelIoEx.
+	// go98-patch (g98#101): Win2K lacks the export too (measured off its
+	// kernel32.dll; the missing-export panic was captured in THROW.TXT in the
+	// os/exec pipe-close path), so gate on the export, not the platform.
+	// CancelIo itself exists on every NT since 3.5.
+	// Find() returns nil ON SUCCESS — fall back when the export is ABSENT,
+	// i.e. Find() != nil. (Inverted == nil here died on win2k-ts98
+	// 2026-12-19 with "Failed to find CancelIoEx" in the os/exec pipe-close
+	// path.) Do not re-flip.
+	if isWin9x() || procCancelIoEx.Find() != nil {
 		return win9xCancelIoEx(s)
 	}
 	r1, _, e1 := SyscallN(procCancelIoEx.Addr(), uintptr(s), uintptr(unsafe.Pointer(o)))

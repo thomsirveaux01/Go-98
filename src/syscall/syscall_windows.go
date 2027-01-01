@@ -741,6 +741,14 @@ func Ftruncate(fd Handle, length int64) (err error) {
 	if isWin9x() { // win98-fork #26: SetFileInformationByHandle absent on 9x
 		return win9xFtruncate(fd, length)
 	}
+	if procSetFileInformationByHandle.Find() != nil {
+		// go98-patch (g98#101): Win2K's kernel32 also lacks
+		// SetFileInformationByHandle (measured 2026-12-18), and LazyProc
+		// panics on the missing export. The win9x path is plain
+		// SetFilePointer+SetEndOfFile — same semantics as the
+		// FileEndOfFileInfo call below, available since NT 3.1.
+		return win9xFtruncate(fd, length)
+	}
 	type _FILE_END_OF_FILE_INFO struct {
 		EndOfFile int64
 	}

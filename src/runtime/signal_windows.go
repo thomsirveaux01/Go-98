@@ -11,23 +11,25 @@ import (
 )
 
 func preventErrorDialogs() {
-	errormode := stdcall(_GetErrorMode)
-	stdcall(_SetErrorMode, errormode|windows.SEM_FAILCRITICALERRORS|windows.SEM_NOGPFAULTERRORBOX|windows.SEM_NOOPENFILEERRORBOX)
-
-	// win98se-fork: WER (Windows Error Reporting) does not exist on Win98 —
-	// WerGetFlags/WerSetFlags calls removed (docs/07 D-1: source-level removal
-	// so the imports vanish). The GetErrorMode/SetErrorMode above exist on
-	// Win98 and already suppress the critical-errors dialog.
+	// win98se-fork (g98#101): the GetErrorMode import is gone — Win2K's
+	// kernel32.dll does not export it (measured 2026-12-18 off the build
+	// box: no GetErrorMode among kernel32's 829 exports), and an
+	// unresolvable static import stops the whole binary from loading there.
+	// SetErrorMode returns the previous mode on every kernel32 we target,
+	// so the read-modify-write becomes two calls; the end state is the same
+	// (old bits | suppressors). WER calls stay removed (docs/07 D-1).
+	const suppress = windows.SEM_FAILCRITICALERRORS | windows.SEM_NOGPFAULTERRORBOX | windows.SEM_NOOPENFILEERRORBOX
+	prev := stdcall(_SetErrorMode, suppress)
+	stdcall(_SetErrorMode, prev|suppress)
 }
 
 // enableWER re-enables Windows error reporting without fault reporting UI.
-func enableWER() {
-	// re-enable Windows Error Reporting
-	errormode := stdcall(_GetErrorMode)
-	if errormode&windows.SEM_NOGPFAULTERRORBOX != 0 {
-		stdcall(_SetErrorMode, errormode^windows.SEM_NOGPFAULTERRORBOX)
-	}
-}
+//
+// win98se-fork (g98#101): no-op. Reachable only via GODEBUG traceback=wer,
+// and its WER machinery (WerGetFlags/WerSetFlags) is already removed
+// (docs/07 D-1), so it could not report anything anyway. It also read the
+// error mode through GetErrorMode, which Win2K's kernel32 does not export.
+func enableWER() {}
 
 // in sys_windows_386.s, sys_windows_amd64.s, and sys_windows_arm64.s
 func exceptiontramp()
@@ -52,7 +54,20 @@ func initExceptionHandler() {
 	// type-assert, explicit panic) never touch OS dispatch — full panic /
 	// recover semantics remain intact.
 	if GOARCH == "386" {
-		// no-op: no OS exception interception on Win98 (option A).
+		if runtimeIsWin9x() {
+			// no-op: no OS exception interception on Win98 (option A).
+		} else {
+			// win98se-fork (g98#101, W2K bring-up): NT-on-386 (Windows 2000)
+			// DOES dispatch exceptions — the Win98 option-A measurement says
+			// nothing about NT. AddVectoredExceptionHandler is XP+ (absent from
+			// W2K kernel32, measured off the VM's own k32.dll copy 2026-12-19),
+			// so register the top-level filter — the registration pre-VEH
+			// upstream Go used on pre-XP systems (go1.19/1.20 still use it for
+			// the continue handler). Without it, every hardware fault is a
+			// silent process death on W2K (measured 2026-12-19: NILTEST.EXE
+			// nil-deref printed no panic and no trace), hiding all diagnosis.
+			stdcall(_SetUnhandledExceptionFilter, abi.FuncPCABI0(exceptiontramp))
+		}
 	} else {
 		stdcall(_AddVectoredContinueHandler, 1, abi.FuncPCABI0(firstcontinuetramp))
 		stdcall(_AddVectoredContinueHandler, 0, abi.FuncPCABI0(lastcontinuetramp))

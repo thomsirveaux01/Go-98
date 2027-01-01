@@ -375,6 +375,23 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 	// win98-fork #39: computed before the duplicates are made, because their
 	// cleanup below is the part that differs between 9x and NT.
 	onWin9x := isWin9x()
+	// go98-patch (g98#101): the process-attribute-list API is Vista-and-later —
+	// Win2K's kernel32 exports NONE of the three (measured 2026-12-19 off a
+	// copy of its kernel32.dll), and LazyProc.Addr PANICS on a missing export.
+	// That panic in newProcThreadAttributeList silently killed the daemon at
+	// its FIRST child spawn (os/exec "route print" at the pump's first 5 s
+	// tick — win2k-ts98, t+5–10 s death). On a system without the exports,
+	// spawn the plain STARTUPINFOW + bInheritHandles way the 9x path uses,
+	// keeping the UTF-16 environment block (NT reads it; only 9x needs the
+	// ANSI conversion win9xCreateProcess does).
+	// NOTE: Find() returns nil ON SUCCESS — the gate must test == nil for
+	// "export present". The first version of this gate had != nil (inverted);
+	// win2k-ts98 proved it 2026-12-19: W2K took the attr-list path and died
+	// with "Failed to find InitializeProcThreadAttributeList". Do not re-flip.
+	attrLists := !onWin9x &&
+		procInitializeProcThreadAttributeList.Find() == nil &&
+		procUpdateProcThreadAttribute.Find() == nil &&
+		procDeleteProcThreadAttributeList.Find() == nil
 	if onWin9x && sys.ParentProcess != 0 {
 		// Refuse reparenting HERE, before any duplicate exists. fork#31 refused it
 		// too, but only after the loop below, which had already duplicated the std
@@ -437,7 +454,8 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 	var procAttrList *procThreadAttributeListContainer
 	var siEx *_STARTUPINFOEXW
 	si := new(StartupInfo)
-	if onWin9x {
+	if !attrLists {
+		// 9x and pre-Vista NT (Win2K): no attribute lists, plain STARTUPINFOW.
 		si.Cb = uint32(unsafe.Sizeof(*si))
 	} else {
 		procAttrList, err = newProcThreadAttributeList(2)
@@ -455,10 +473,10 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 		si.ShowWindow = SW_HIDE
 	}
 	if sys.ParentProcess != 0 {
-		if onWin9x {
-			// Unreachable since win98-fork #39 moved this refusal above the handle
-			// duplicates; kept so the constraint is still stated where the attribute
-			// it belongs to is used.
+		if !attrLists {
+			// Unreachable on 9x since win98-fork #39 moved this refusal above the
+			// handle duplicates; the same refusal covers pre-Vista NT, where the
+			// _PROC_THREAD_ATTRIBUTE_PARENT_PROCESS attribute cannot be set either.
 			return 0, 0, EWINDOWS
 		}
 		err = procAttrList.update(_PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, unsafe.Pointer(&sys.ParentProcess), unsafe.Sizeof(sys.ParentProcess))
@@ -489,7 +507,7 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 	// say "only these": bInheritHandles passes every inheritable handle the process
 	// holds. Go marks exactly the handles it wants passed as inheritable, so the set
 	// is the same in practice; the guarantee is weaker, and 9x is why.
-	if willInheritHandles && !onWin9x {
+	if willInheritHandles && attrLists {
 		err = procAttrList.update(_PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&fd[0]), uintptr(len(fd))*unsafe.Sizeof(fd[0]))
 		if err != nil {
 			return 0, 0, err
@@ -501,26 +519,31 @@ func StartProcess(argv0 string, argv []string, attr *ProcAttr) (pid int, handle 
 		return 0, 0, err
 	}
 
-	if !onWin9x {
+	if attrLists {
 		siEx.ProcThreadAttributeList = procAttrList.list()
 	}
 	pi := new(ProcessInformation)
 	flags := sys.CreationFlags
 	if !onWin9x {
 		// On 9x NEITHER flag is set here: win9xCreateProcess converts the wide block
-		// to ANSI and clears CREATE_UNICODE_ENVIRONMENT itself, and
-		// _EXTENDED_STARTUPINFO_PRESENT would point the kernel at a structure we are
-		// deliberately not building.
-		flags |= CREATE_UNICODE_ENVIRONMENT | _EXTENDED_STARTUPINFO_PRESENT
+		// to ANSI and clears CREATE_UNICODE_ENVIRONMENT itself. On NT the UTF-16
+		// block is kept; _EXTENDED_STARTUPINFO_PRESENT only rides along when the
+		// attribute list exists (pre-Vista NT has never heard of STARTUPINFOEX).
+		flags |= CREATE_UNICODE_ENVIRONMENT
+		if attrLists {
+			flags |= _EXTENDED_STARTUPINFO_PRESENT
+		}
 	}
 	var envPtr *uint16
 	if len(envBlock) > 0 {
 		envPtr = &envBlock[0]
 	}
 	if sys.Token != 0 {
-		if onWin9x {
-			// CreateProcessAsUser is NT-only. Calling it through LazyProc would PANIC
-			// on the missing export rather than return an error, so refuse here.
+		if !attrLists {
+			// CreateProcessAsUser is NT-only (and absent from Win2K's kernel32,
+			// measured) AND needs the attribute list for its token hand-off. Calling
+			// it through LazyProc would PANIC on the missing export rather than
+			// return an error, so refuse here.
 			return 0, 0, EWINDOWS
 		}
 		err = CreateProcessAsUser(sys.Token, argv0p, argvp, sys.ProcessAttributes, sys.ThreadAttributes, willInheritHandles, flags, envPtr, dirp, si, pi)
